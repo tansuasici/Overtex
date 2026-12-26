@@ -117,6 +117,9 @@ describe('tokenVerdict', () => {
   it('forgets a token the server does not know, asks about one it does not let do this', () => {
     expect(tokenVerdict(401)).toBe('forget');
     expect(tokenVerdict(403)).toBe('ask');
-    expect([undefined, 0, 404, 409].map(tokenVerdict)).toEqual(['keep', 'keep', 'keep', 'keep']);
+    expect([undefined, 404, 409].map(tokenVerdict)).toEqual(['keep', 'keep', 'keep']);
+  });
+  it('does not keep a token no server has looked at', () => {
+    expect([0, 500, 503].map(tokenVerdict)).toEqual(['unsure', 'unsure', 'unsure']);
   });
 });

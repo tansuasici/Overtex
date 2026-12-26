@@ -1036,7 +1036,7 @@ class GitSync implements vscode.Disposable {
       } catch (err) {
         failed = err;
       }
-      const verdict = tokenVerdict(failed instanceof ForgeError ? failed.status : undefined);
+      const verdict = tokenVerdict(failed instanceof ForgeError ? failed.status : failed ? 0 : undefined);
       if (verdict === 'forget') {
         await this.context.secrets.delete(key);
       } else if (verdict === 'keep' && fresh) {

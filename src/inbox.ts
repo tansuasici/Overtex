@@ -147,9 +147,6 @@ class Inbox implements vscode.Disposable {
         .showWarningMessage('Overtex: GitHub was not checked for invitations, because you are not signed in to it.', signIn)
         .then(async (c) => c && (await githubClient(true)) && this.open());
     }
-    if (items.length === 1) {
-      return this.offer(items[0]);
-    }
     const chosen = await vscode.window.showQuickPick(
       [
         ...items.map((i) => ({ label: i.label, description: describe(i), item: i as InboxItem | undefined })),
