@@ -1020,7 +1020,7 @@
           "type": "string",
           "default": "~/Overtex",
           "scope": "machine",
-          "description": "Where Overtex puts projects you join from an invitation (Overtex: Pending Invitations). Each project gets its own folder inside it."
+          "description": "Where Overtex puts projects you join from an invitation (Overtex: Pending Invitations) or an invite code (Overtex: Enter Invite Code). Each project gets its own folder inside it."
         },
         "overtex.latex.mainFile": {
           "type": "string",

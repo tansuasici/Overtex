@@ -49,9 +49,9 @@ This step puts your project online as a **private** copy that only you and the p
 
 1. Run **Overtex: Share Changes**.
 2. Overtex says the folder is not set up for sharing yet and offers **Set Up**. Choose it. This starts keeping versions of your files with git.
-3. Overtex asks where to make a private copy, GitHub or GitLab, and to sign in. Use VS Code's own sign-in when it asks.
-4. It asks whether to leave build files such as `main.aux` and `main.pdf` out. Choose **Leave Out**: your co-authors build those themselves.
-5. Type a short description of what you changed, for example `First draft`, or just press Enter.
+3. It asks whether to leave build files such as `main.aux` and `main.pdf` out. Choose **Leave Out**: your co-authors build those themselves.
+4. Type a short description of what you changed, for example `First draft`, or just press Enter.
+5. Overtex asks where to make a private copy, GitHub or GitLab, what to call it, and to sign in. Use VS Code's own sign-in when it asks.
 
 Your project is now online. The status bar shows how many changes there are to send (↑) and to get (↓).
 

@@ -8,7 +8,7 @@ Open **Preferences: Open Settings (UI)** and search for `overtex`, or add these 
 
 | Setting | Values | Default | Description |
 | --- | --- | --- | --- |
-| `overtex.projectsFolder` | string | `"~/Overtex"` | Where Overtex puts projects you join from an invitation (Overtex: Pending Invitations). Each project gets its own folder inside it. |
+| `overtex.projectsFolder` | string | `"~/Overtex"` | Where Overtex puts projects you join from an invitation (Overtex: Pending Invitations) or an invite code (Overtex: Enter Invite Code). Each project gets its own folder inside it. |
 
 ## latex
 

@@ -61,7 +61,13 @@ export async function run(): Promise<void> {
   const targets: Record<string, PageRect> = {};
   let failed = 0;
 
+  // OVERTEX_E2E_ONLY=text runs only the steps with that text in their name (while working on one of them).
+  const only = process.env.OVERTEX_E2E_ONLY;
+
   async function step(name: string, fn: () => Promise<void>): Promise<void> {
+    if (only && !name.includes(only)) {
+      return;
+    }
     try {
       await fn();
       console.log(`  ✓ ${name}`);
@@ -1289,6 +1295,16 @@ export async function run(): Promise<void> {
       assert.strictEqual(git(own, 'show', 'main:main.tex') + '\n', mine);
       assert.ok(git(own, 'log', '--format=%s', 'main').includes('Co-author line two'));
 
+      // An edit still unsaved in the editor is shared too.
+      const typing = await vscode.workspace.openTextDocument(path.join(work, 'main.tex'));
+      const typed = new vscode.WorkspaceEdit();
+      typed.insert(typing.uri, new vscode.Position(typing.lineCount - 1, 0), 'not saved yet\n');
+      await vscode.workspace.applyEdit(typed);
+      assert.ok(typing.isDirty);
+      await vscode.commands.executeCommand('overtex.shareChanges', { uri: vscode.Uri.file(work), message: 'Typed' });
+      assert.ok(git(own, 'show', 'main:main.tex').includes('not saved yet'), 'the unsaved edit was saved and shared');
+      assert.ok(!typing.isDirty);
+
       // Get Changes combines a co-author version without sending anything.
       git(co, 'pull', '--no-rebase', '-q', own, 'main');
       fs.writeFileSync(path.join(co, 'notes.txt'), 'from the co-author\n');
@@ -1492,6 +1508,10 @@ export async function run(): Promise<void> {
       const thesis = await vscode.commands.executeCommand<string>('overtex.pendingInvitations', { label: 'lab/thesis', choice: 'Open', folder: projects });
       assert.strictEqual(thesis, path.join(projects, 'thesis'));
       assert.strictEqual(fs.readFileSync(path.join(thesis, 'main.tex'), 'utf8'), 'lab/thesis\n');
+      // A project already accepted elsewhere is opened by its address.
+      const again = await vscode.commands.executeCommand<string>('overtex.pendingInvitations', { address: 'https://github.com/ada/paper/tree/main', folder: projects });
+      assert.strictEqual(again, path.join(projects, 'paper-3'));
+      assert.strictEqual(fs.readFileSync(path.join(again, 'main.tex'), 'utf8'), 'ada/paper\n');
       // Opened once, it is not offered again.
       assert.strictEqual(await vscode.commands.executeCommand('overtex.pendingInvitations', { label: 'lab/thesis', choice: 'Open', folder: projects }), undefined);
     } finally {
@@ -1503,7 +1523,7 @@ export async function run(): Promise<void> {
     }
   });
 
-  await step('invite codes: GitHub and GitLab copies give each other read access, empty project starts from the co-author, a new GitLab copy is made, also for an empty folder', async () => {
+  await step('invite codes: GitHub and GitLab copies give each other read access, empty project starts from the co-author, a new GitLab copy is made, also for an empty folder and with no folder at all', async () => {
     const box = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'overtex-codes-')));
     const git = (cwd: string, ...args: string[]) =>
       execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' }).trim();
@@ -1518,7 +1538,7 @@ export async function run(): Promise<void> {
         calls.push({ method: req.method ?? '', url: req.url ?? '', auth: req.headers.authorization, token: req.headers['private-token'] as string | undefined, body });
         const ok =
           req.method === 'POST' &&
-          ['/repos/ada/paper/keys', '/gl/projects/bo%2Fpaper/deploy_keys', '/gl/projects/cy%2Fpaper/deploy_keys', '/gl/projects/dee%2Fpaper/deploy_keys', '/gl/projects'].includes(req.url ?? '');
+          ['/repos/ada/paper/keys', '/gl/projects/bo%2Fpaper/deploy_keys', '/gl/projects/cy%2Fpaper/deploy_keys', '/gl/projects/dee%2Fpaper/deploy_keys', '/gl/projects/fay%2Fpaper/deploy_keys', '/gl/projects'].includes(req.url ?? '');
         const made =
           req.url === '/gl/projects'
             ? { path_with_namespace: `${glOwner}/paper`, ssh_url_to_repo: `git@gitlab.com:${glOwner}/paper.git`, http_url_to_repo: `https://gitlab.com/${glOwner}/paper.git` }
@@ -1664,6 +1684,15 @@ export async function run(): Promise<void> {
       const cyData = JSON.parse(Buffer.from(cyAnswer.slice('overtex-join:'.length), 'base64url').toString());
       assert.deepStrictEqual({ host: cyData.host, path: cyData.path }, { host: 'gitlab.com', path: 'cy/paper' });
 
+      // Cy's project started apart from Ada's: the two cannot be combined, but Cy can still send their own work.
+      mapTo(cy, adaBare, git(cy, 'config', '--get', 'remote.coauthor-ada.url'));
+      git(cy, 'config', 'user.name', 'Cy');
+      git(cy, 'config', 'user.email', 'cy@example.invalid');
+      fs.appendFileSync(path.join(cy, 'notes.tex'), 'more from cy\n');
+      await vscode.commands.executeCommand('overtex.shareChanges', { uri: vscode.Uri.file(cy), message: 'Cy edit' });
+      assert.strictEqual(git(cyBare, 'log', '-1', '--format=%s', 'main'), 'Cy edit', "Cy's own copy got the change");
+      assert.ok(!fs.existsSync(path.join(cy, 'main.tex')), "nothing of Ada's was mixed in");
+
       // Dee has only an empty folder with git, no commits and no online copy: entering the invite makes a
       // private GitLab project and sends nothing to it, Get Changes starts from Ada's copy, Share goes to Dee's.
       const deeBare = path.join(box, 'dee.git');
@@ -1702,6 +1731,67 @@ export async function run(): Promise<void> {
       await vscode.commands.executeCommand('overtex.shareChanges', { uri: vscode.Uri.file(dee), message: 'Dee edit' });
       assert.strictEqual(git(deeBare, 'log', '-1', '--format=%s', 'main'), 'Dee edit', "Dee's copy got the change");
       assert.strictEqual(git(adaBare, 'rev-parse', 'main'), adaBeforeDee, "nothing was sent to Ada's copy");
+
+      // Gus has a paper with git but no online copy: Share Changes makes a private one and sends it there.
+      const gusBare = path.join(box, 'gus.git');
+      git(box, 'init', '--bare', gusBare);
+      const gus = path.join(box, 'gus');
+      git(box, 'init', gus);
+      git(gus, 'config', 'user.name', 'Gus');
+      git(gus, 'config', 'user.email', 'gus@example.invalid');
+      mapTo(gus, gusBare, 'git@gitlab.com:gus/paper.git');
+      glOwner = 'gus';
+      calls.length = 0;
+      const gusArgs = { uri: vscode.Uri.file(gus), message: 'First draft', yes: true, host: 'gitlab.com', repoName: 'paper', ssh: true };
+      await vscode.commands.executeCommand('overtex.shareChanges', gusArgs);
+      assert.strictEqual(calls.length, 0, 'an empty project makes no online copy');
+      fs.writeFileSync(path.join(gus, 'main.tex'), 'from gus\n');
+      await vscode.commands.executeCommand('overtex.shareChanges', gusArgs);
+      assert.deepStrictEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /gl/projects']);
+      assert.strictEqual(git(gusBare, 'log', '-1', '--format=%s', 'main'), 'First draft', 'the project went to the new copy');
+
+      // Fay has no project at all: entering the invite makes the folder in the projects folder.
+      const projects = path.join(box, 'projects');
+      const fayArgs = { folder: projects, code: invite, yes: true, host: 'gitlab.com', repoName: 'paper', ssh: true };
+      // Her online copy cannot be made: no empty folder is left behind.
+      await vscode.commands.executeCommand('overtex.enterInviteCode', { ...fayArgs, host: 'github.com' });
+      assert.deepStrictEqual(fs.readdirSync(projects), [], 'a folder nothing came of is removed');
+      const openRepos = (await vscode.commands.executeCommand('git.api.getRepositories')) as string[];
+      assert.ok(!openRepos.some((u) => u.includes('/projects/paper')), 'and Git no longer has it open');
+
+      glOwner = 'fay';
+      calls.length = 0;
+      const fayAnswer = (await vscode.commands.executeCommand('overtex.enterInviteCode', fayArgs)) as string;
+      assert.match(fayAnswer ?? '', /^overtex-join:/);
+      assert.deepStrictEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /gl/projects', 'POST /gl/projects/fay%2Fpaper/deploy_keys']);
+      const fay = path.join(projects, 'paper');
+      const fayUri = vscode.Uri.file(fay);
+      assert.deepStrictEqual(fs.readdirSync(fay), ['.git'], "nothing of Ada's is here yet");
+      const waitingFile = path.join(fay, '.git', 'overtex', 'waiting.json');
+      assert.strictEqual(JSON.parse(fs.readFileSync(waitingFile, 'utf8')).answer, fayAnswer, 'the answer code can be copied again');
+
+      // The same invite again leads to the folder that is there, and sends nothing.
+      calls.length = 0;
+      void vscode.commands.executeCommand('overtex.enterInviteCode', fayArgs);
+      await new Promise((r) => setTimeout(r, 500));
+      assert.deepStrictEqual(fs.readdirSync(projects), ['paper']);
+      assert.strictEqual(calls.length, 0);
+
+      // Until Ada enters the answer her copy cannot be read; then her files arrive.
+      const fayAlias = git(fay, 'config', '--get', 'remote.coauthor-ada.url');
+      const closed = path.join(box, 'closed.git');
+      mapTo(fay, closed, fayAlias);
+      assert.strictEqual(await vscode.commands.executeCommand('overtex.waitingForCoauthor', { uri: fayUri }), false);
+      assert.ok(fs.existsSync(waitingFile), 'still waiting');
+      git(fay, 'config', '--remove-section', `url.${closed}`);
+      mapTo(fay, adaBare, fayAlias);
+      assert.strictEqual(await vscode.commands.executeCommand('overtex.waitingForCoauthor', { uri: fayUri }), true);
+      assert.strictEqual(
+        fs.readFileSync(path.join(fay, 'main.tex'), 'utf8').replace(/\r\n/g, '\n'),
+        git(adaBare, 'show', 'main:main.tex') + '\n',
+        "Ada's files arrived on their own"
+      );
+      assert.ok(!fs.existsSync(waitingFile), 'no longer waiting');
     } finally {
       delete process.env.OVERTEX_E2E_GITHUB_API;
       delete process.env.OVERTEX_E2E_GITLAB_API;

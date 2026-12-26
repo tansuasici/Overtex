@@ -10,6 +10,15 @@ export class ForgeError extends Error {
   }
 }
 
+/**
+ * What to do with an access token after a call made with it: `forget` one the server does not know,
+ * `ask` about one that may lack a permission (or you may lack it yourself), `keep` any other. A token
+ * is only kept for the next time once the server took it.
+ */
+export function tokenVerdict(status: number | undefined): 'keep' | 'forget' | 'ask' {
+  return status === 401 ? 'forget' : status === 403 ? 'ask' : 'keep';
+}
+
 export interface CreatedProject {
   /** owner/name (or namespace/name) */
   path: string;

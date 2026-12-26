@@ -5,6 +5,7 @@ import * as path from 'path';
 import { buildSettings } from './config';
 import { checkSubmission, summarize, SubmissionFinding, SubmissionReport } from './latex/submission';
 import type { BuildResult } from './latex/builder';
+import { tellNoDocument } from './tell';
 
 /**
  * Overtex: Check Submission. Builds the project, then looks for what venues and arXiv reject:
@@ -31,7 +32,7 @@ export class SubmissionCheck implements vscode.Disposable {
   async run(): Promise<SubmissionReport | undefined> {
     const main = this.mainFile();
     if (!main) {
-      void vscode.window.showWarningMessage('Overtex: no LaTeX document found to check.');
+      tellNoDocument('check');
       return undefined;
     }
     if (buildSettings().tool === 'tectonic') {

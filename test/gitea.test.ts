@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { ForgeError } from '../src/shared/forge';
 import { CODEBERG_HOST_KEY, GiteaClient, GiteaError } from '../src/shared/gitea';
 import { GitLabError } from '../src/shared/gitlab';
+import { tokenVerdict } from '../src/shared/forge';
 
 const API = 'https://git.example.org/api/v1';
 const KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOvertexTestKeyOvertexTestKeyOvertexTest';
@@ -109,5 +110,13 @@ describe('Codeberg host key', () => {
   it('matches the fingerprint Codeberg documents', () => {
     const fp = createHash('sha256').update(Buffer.from(CODEBERG_HOST_KEY, 'base64')).digest('base64').replace(/=+$/, '');
     expect(`SHA256:${fp}`).toBe('SHA256:mIlxA9k46MmM6qdJOdMnAQpzGxF4WIVVL+fj+wZbw0g');
+  });
+});
+
+describe('tokenVerdict', () => {
+  it('forgets a token the server does not know, asks about one it does not let do this', () => {
+    expect(tokenVerdict(401)).toBe('forget');
+    expect(tokenVerdict(403)).toBe('ask');
+    expect([undefined, 0, 404, 409].map(tokenVerdict)).toEqual(['keep', 'keep', 'keep', 'keep']);
   });
 });

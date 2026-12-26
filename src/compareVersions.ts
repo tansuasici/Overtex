@@ -4,6 +4,7 @@ import * as path from 'path';
 import { buildSettings, settings } from './config';
 import { isCancellation } from './latex/bibCheck';
 import { Commit, CompareError, CompareResult, Version, compareVersions, listCommits } from './latex/latexdiff';
+import { tellNoDocument } from './tell';
 
 export interface CompareDeps {
   mainFile: () => string | null;
@@ -85,7 +86,7 @@ async function chooseVersions(main: string): Promise<{ old: Version; new: Versio
 export async function compareVersionsCommand(deps: CompareDeps, args?: CompareArgs): Promise<CompareResult | undefined> {
   const main = deps.mainFile();
   if (!main) {
-    void vscode.window.showWarningMessage('Overtex: no LaTeX document found to compare.');
+    tellNoDocument('compare');
     return undefined;
   }
   const versions = args ? { old: args.old, new: args.new ?? { file: main } } : await chooseVersions(main);

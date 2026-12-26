@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 
 import { Baseline, HistoryStore, collectSources, historyDir, isSourceFile } from './latex/history';
 import { Hunk, acceptHunk, hunkKey, hunkText, hunks, splitLines, wordChanges } from './latex/trackChanges';
+import { tellNoDocument } from './tell';
 
 const SCHEME = 'overtex-baseline';
 const CONTEXT_KEY = 'overtex.trackingChanges';
@@ -407,7 +408,7 @@ export function registerTrackChanges(context: vscode.ExtensionContext, options: 
   const start = async (): Promise<boolean> => {
     const main = options.mainFile();
     if (!main) {
-      void vscode.window.showWarningMessage('Overtex: no LaTeX document found to track.');
+      tellNoDocument('track');
       return false;
     }
     if (load()) {

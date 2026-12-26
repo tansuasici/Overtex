@@ -5,6 +5,7 @@ import * as path from 'path';
 import { buildSettings } from './config';
 import { createZip, packArxiv } from './latex/arxiv';
 import type { BuildResult } from './latex/builder';
+import { tellNoDocument } from './tell';
 
 /**
  * Overtex: Export for arXiv. Builds the project, then zips the files TeX actually read (plus the
@@ -16,7 +17,7 @@ export async function exportArxiv(
 ): Promise<void> {
   const main = mainFile();
   if (!main) {
-    void vscode.window.showWarningMessage('Overtex: no LaTeX document found to export.');
+    tellNoDocument('export');
     return;
   }
   if (buildSettings().tool === 'tectonic') {

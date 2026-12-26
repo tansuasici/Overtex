@@ -114,6 +114,23 @@ export function startingRef(remoteBranches: string[], remotes: string[], branch:
   return undefined;
 }
 
+/**
+ * A co-author's version to combine into `branch`: the branch of the same name, else the only one they
+ * have (yours may be `main` and theirs `master`). `others`: they have several, none of that name.
+ */
+export function coauthorRef(remoteBranches: string[], remote: string, branch: string): { ref: string } | { others: string[] } | undefined {
+  const names = remoteBranches.filter((b) => b.startsWith(`${remote}/`) && b !== `${remote}/HEAD`).map((b) => b.slice(remote.length + 1));
+  if (names.includes(branch)) {
+    return { ref: `${remote}/${branch}` };
+  }
+  return names.length === 1 ? { ref: `${remote}/${names[0]}` } : names.length ? { others: names } : undefined;
+}
+
+export function unrelatedHistories(err: unknown): boolean {
+  const { stderr, message } = (err ?? {}) as { stderr?: string; message?: string };
+  return /unrelated histories/i.test(`${stderr ?? ''}\n${message ?? ''}`);
+}
+
 export interface SyncCounts {
   /** Edited files not yet saved as a version. */
   changes: number;
@@ -189,7 +206,7 @@ export function describeGitError(err: unknown): string {
       return 'You have edits that are not shared yet in files that also changed online. Run Overtex: Share Changes instead: it saves your edits first.';
   }
   const text = `${stderr}\n${message}`;
-  if (/unrelated histories/i.test(text)) {
+  if (unrelatedHistories(err)) {
     return 'The two copies do not share a starting point, so Overtex cannot combine them. One of you should start from a copy of the other.';
   }
   if (/would be overwritten by merge/i.test(text)) {

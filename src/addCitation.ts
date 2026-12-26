@@ -109,7 +109,7 @@ export async function appendToBib(bib: BibTarget, entries: string): Promise<bool
     void vscode.window.showErrorMessage(`Overtex: could not write ${vscode.workspace.asRelativePath(bib)}.`);
     return false;
   }
-  if (bib.created) {
+  if (bib.created && !bib.named) {
     void vscode.window.showInformationMessage(
       `Overtex: created ${vscode.workspace.asRelativePath(bib)}. Add \\bibliography{${path.basename(bib.fsPath, '.bib')}} (or \\addbibresource{${path.basename(bib.fsPath)}}) to your document so it is used.`
     );
@@ -142,7 +142,8 @@ export function mainFileText(main: string): string {
   return open ? open.getText() : fs.existsSync(main) ? fs.readFileSync(main, 'utf8') : '';
 }
 
-export type BibTarget = vscode.Uri & { created?: boolean };
+/** `created`: the file is not there yet; `named`: the document names it already. */
+export type BibTarget = vscode.Uri & { created?: boolean; named?: boolean };
 
 /**
  * The bibliography the main file names, else the workspace's only .bib, else one the user
@@ -159,7 +160,7 @@ export async function chooseBibFile(main: string | null): Promise<BibTarget | un
       return pickBib(present);
     }
     if (named.length > 0) {
-      return Object.assign(named[0], { created: true });
+      return Object.assign(named[0], { created: true, named: true });
     }
   }
 

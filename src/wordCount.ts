@@ -4,6 +4,7 @@ import * as path from 'path';
 
 import { texEnv } from './latex/texEnv';
 import { parseTexcount, texcountArgs, wordCountDetails, wordCountLabel, WordCount } from './latex/wordCount';
+import { tellNoDocument } from './tell';
 
 /**
  * Word count in the status bar, from texcount (part of TeX Live and MiKTeX). Counted after each
@@ -38,7 +39,7 @@ export class WordCounter implements vscode.Disposable {
   async run(): Promise<WordCount | undefined> {
     const main = this.mainFile();
     if (!main) {
-      void vscode.window.showWarningMessage('Overtex: no LaTeX document found to count.');
+      tellNoDocument('count');
       return undefined;
     }
     const count = await runTexcount(main);

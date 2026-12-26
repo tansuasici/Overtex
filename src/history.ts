@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import { FileChange, HistoryStore, Snapshot, changesBetween, historyDir } from './latex/history';
+import { tellNoDocument } from './tell';
 
 const SCHEME = 'overtex-snapshot';
 
@@ -151,6 +152,9 @@ export function registerHistory(context: vscode.ExtensionContext, options: Histo
       refresh();
       return snapshot;
     } catch (err) {
+      if (trigger === 'manual') {
+        throw err;
+      }
       options.log(`Could not save a history snapshot: ${err instanceof Error ? err.message : String(err)}\n`);
       return undefined;
     }
@@ -182,7 +186,7 @@ export function registerHistory(context: vscode.ExtensionContext, options: Histo
   const saveSnapshot = async () => {
     const main = options.mainFile();
     if (!main) {
-      void vscode.window.showWarningMessage('Overtex: no LaTeX document found to take a snapshot of.');
+      tellNoDocument('take a snapshot of');
       return undefined;
     }
     await Promise.all(vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file').map((d) => d.save()));
@@ -190,7 +194,13 @@ export function registerHistory(context: vscode.ExtensionContext, options: Histo
       void vscode.window.showInformationMessage('Overtex: history is turned off; overtex.history.maxSnapshots is 0.');
       return undefined;
     }
-    const snapshot = record(main, null, 'manual');
+    let snapshot: Snapshot | undefined;
+    try {
+      snapshot = record(main, null, 'manual');
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Overtex: could not save the snapshot: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
     vscode.window.setStatusBarMessage(snapshot ? 'Overtex: snapshot saved' : 'Overtex: nothing changed since the last snapshot', 4000);
     return snapshot;
   };
