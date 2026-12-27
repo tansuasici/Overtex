@@ -1582,6 +1582,9 @@ export async function run(): Promise<void> {
       assert.ok(fs.readFileSync(path.join(adaKeys, `${inviteData.id}.pub`), 'utf8').startsWith(inviteData.key));
       assert.strictEqual(calls.length, 0, 'making a code sends nothing');
 
+      const awaited = () => vscode.commands.executeCommand('overtex.sentInvites', { uri: vscode.Uri.file(ada) });
+      assert.strictEqual(await awaited(), 1, 'Ada waits for an answer');
+
       // Bo has an empty project with an empty copy on GitLab, and enters the invite.
       const bo = path.join(box, 'bo');
       git(box, 'init', bo);
@@ -1630,9 +1633,14 @@ export async function run(): Promise<void> {
       assert.strictEqual(calls.length, 0, 'refused codes send nothing');
       assert.strictEqual(git(bo, 'remote').split('\n').length, 2);
 
-      // Ada enters the answer: Bo's key reads Ada's copy, and Ada gets Bo's changes.
-      const remote = await vscode.commands.executeCommand('overtex.enterInviteCode', { uri: vscode.Uri.file(ada), code: answer, yes: true });
+      // Ada enters the answer with another project open: it is connected in the project the
+      // invite was made in. Bo's key reads Ada's copy, and Ada gets Bo's changes.
+      const elsewhere = path.join(box, 'elsewhere');
+      git(box, 'init', elsewhere);
+      const remote = await vscode.commands.executeCommand('overtex.enterInviteCode', { uri: vscode.Uri.file(elsewhere), code: answer, yes: true });
       assert.strictEqual(remote, 'coauthor-bo');
+      assert.strictEqual(git(elsewhere, 'remote'), '', 'the open project is left alone');
+      assert.strictEqual(await awaited(), 0, 'nothing awaited any more');
       assert.deepStrictEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /repos/ada/paper/keys']);
       assert.deepStrictEqual(JSON.parse(calls[0].body), { title: 'Overtex co-author: gitlab.com/bo/paper', key: answerData.key, read_only: true });
       assert.strictEqual(calls[0].auth, 'Bearer e2e');

@@ -54,9 +54,11 @@ import {
   type Host,
   type HostedRepo,
 } from './inviteCode';
+import { readSent, withSent, withoutSent, type SentInvite } from './sentInvites';
+import { SteadyState } from './steadyState';
 import { tellNoGit } from './tell';
 import { newProjectFolder, openProjectFolder, projectsBase } from './projectFolder';
-import { clearWaiting, readProblem, readWaiting, stillLooking, writeWaiting, type ReadProblem, type Waiting } from './waiting';
+import { WAIT_FOR, clearWaiting, readProblem, readWaiting, stillLooking, writeWaiting, type ReadProblem, type Waiting } from './waiting';
 
 export interface SyncArgs {
   /** A file or folder inside the repository; the active file's repository otherwise. */
@@ -128,6 +130,8 @@ const GITLAB_TOKEN = 'overtex.gitlabToken';
 const GITLAB_WEB = 'https://gitlab.com';
 /** globalState: the Git servers of your own Overtex has used, as ServerRecord[]. */
 const SERVERS = 'overtex.gitServers';
+/** globalState: the invite codes you made that are not answered yet, as SentInvite[]. */
+const SENT = 'overtex.sentInvites';
 
 /** What a server other than GitHub runs. Forgejo (Codeberg's) answers like Gitea. */
 type Forge = 'gitlab' | 'gitea';
@@ -251,7 +255,8 @@ export function registerGitSync(context: vscode.ExtensionContext, deps: Deps): v
     vscode.commands.registerCommand('overtex.createInviteCode', (args?: CodeArgs | vscode.Uri) => sync.createInviteCode(asArgs(args))),
     vscode.commands.registerCommand('overtex.enterInviteCode', (args?: CodeArgs | vscode.Uri) => sync.enterInviteCode(asArgs(args))),
     // The status item's command; not in the command palette.
-    vscode.commands.registerCommand('overtex.waitingForCoauthor', (args?: SyncArgs) => sync.openWaiting(asArgs(args)))
+    vscode.commands.registerCommand('overtex.waitingForCoauthor', (args?: SyncArgs) => sync.openWaiting(asArgs(args))),
+    vscode.commands.registerCommand('overtex.sentInvites', (args?: SyncArgs) => sync.openSent(asArgs(args)))
   );
   void sync.start();
 }
@@ -269,6 +274,8 @@ class GitSync implements vscode.Disposable {
   private started = false;
   private retry: vscode.Disposable | undefined;
   private readonly waitingItem = vscode.window.createStatusBarItem('overtex.waiting', vscode.StatusBarAlignment.Left, 47);
+  private readonly sentItem = vscode.window.createStatusBarItem('overtex.sentInvites', vscode.StatusBarAlignment.Left, 46);
+  private readonly state: SteadyState;
   /** Open projects waiting for a co-author, by root folder. */
   private readonly waiting = new Map<string, WaitingProject>();
   private lastLook = 0;
@@ -282,7 +289,10 @@ class GitSync implements vscode.Disposable {
     this.item.command = 'overtex.shareChanges';
     this.waitingItem.name = 'Overtex Waiting for Co-author';
     this.waitingItem.command = 'overtex.waitingForCoauthor';
-    this.disposables.push(this.waitingItem);
+    this.sentItem.name = 'Overtex Waiting for Answer Code';
+    this.sentItem.command = 'overtex.sentInvites';
+    this.state = new SteadyState(context.globalState);
+    this.disposables.push(this.waitingItem, this.sentItem, this.state);
     this.disposables.push(deps.onDidChangeShowStatus(() => this.render()));
   }
 
@@ -305,7 +315,9 @@ class GitSync implements vscode.Disposable {
     this.disposables.push(
       api.onDidOpenRepository(() => this.watch()),
       api.onDidCloseRepository(() => this.watch()),
-      vscode.window.onDidChangeActiveTextEditor(() => this.watch())
+      vscode.window.onDidChangeActiveTextEditor(() => this.watch()),
+      // Another window may have entered the answer.
+      vscode.window.onDidChangeWindowState((s) => s.focused && this.renderSent())
     );
     this.watch();
   }
@@ -368,6 +380,7 @@ class GitSync implements vscode.Disposable {
       this.repoListener = repo?.state.onDidChange(() => this.render());
     }
     this.render();
+    this.renderSent();
   }
 
   private render(): void {
@@ -489,8 +502,9 @@ class GitSync implements vscode.Disposable {
         const key = await newKey(dir, id, { role: 'invite' });
         result = encodeCode({ kind: 'invite', repo: own.repo, key, id });
         await vscode.env.clipboard.writeText(result);
+        await this.setSent(withSent(readSent(this.state.get(SENT)), { id, root: repo.rootUri.fsPath, dir, code: result, since: Date.now() }));
         void vscode.window.showInformationMessage(
-          'Overtex: invite code copied. Send it to your co-author: they paste it with "Overtex: Enter Invite Code" and send you back an answer code, which you enter the same way.'
+          'Overtex: invite code copied. Send it to your co-author: they paste it with "Overtex: Enter Invite Code" and send you back an answer code, which you enter the same way. The status bar shows that you are waiting for it.'
         );
       },
       { needsRemote: false }
@@ -535,17 +549,11 @@ class GitSync implements vscode.Disposable {
       void vscode.window.showWarningMessage(`Overtex: ${(err as Error).message}`);
       return undefined;
     }
-    if (args.uri) {
-      return this.connect(code, args, false);
-    }
     const open = vscode.workspace.workspaceFolders?.[0];
     if (code.kind === 'join') {
-      if (!open) {
-        void vscode.window.showWarningMessage(
-          'Overtex: this is an answer to an invite you made. Open the project you made the invite in (File > Open Folder…) and enter the code there.'
-        );
-        return undefined;
-      }
+      return this.enterAnswer(code, args, !!open);
+    }
+    if (args.uri) {
       return this.connect(code, args, false);
     }
     // Only the end-to-end tests may choose the folder.
@@ -572,6 +580,129 @@ class GitSync implements vscode.Disposable {
       void vscode.window.showErrorMessage(`Overtex: could not set up the project folder: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
     }
+  }
+
+  /** Connects an answer code in the project its invite was made in, whichever project is open here. */
+  private async enterAnswer(code: Code, args: CodeArgs, open: boolean): Promise<string | undefined> {
+    const sent = readSent(this.state.get(SENT)).find((i) => i.id === code.id);
+    if (!sent) {
+      if (!open && !args.uri) {
+        void vscode.window.showWarningMessage(
+          'Overtex: this is an answer to an invite you made. Open the project you made the invite in (File > Open Folder…) and enter the code there.'
+        );
+        return undefined;
+      }
+      return this.connect(code, args, false);
+    }
+    if (!readMeta(sent.dir, sent.id)) {
+      // Moved or deleted since. The open project may be that one, in its new place.
+      const api = await this.gitApi();
+      const here = api && this.repoFor(api, args.uri);
+      const dir = here && (await this.overtexDir(here).catch(() => undefined));
+      if (dir && readMeta(dir, sent.id)) {
+        return this.connect(code, { ...args, uri: here.rootUri }, false);
+      }
+      void vscode.window.showWarningMessage(
+        `Overtex: this answers an invite you made in ${sent.root}, but that project is not there any more. If you moved it, open it in its new place and enter the code there.`
+      );
+      return undefined;
+    }
+    const api = await this.gitApi();
+    if (!api) {
+      tellNoGit();
+      return undefined;
+    }
+    const root = vscode.Uri.file(sent.root);
+    const had = api.repositories.some((r) => r.rootUri.fsPath === sent.root);
+    if (!had && !(await api.openRepository(root))) {
+      const c = await vscode.window.showWarningMessage(
+        `Overtex: this answers the invite you made in ${sent.root}, which Git did not open here. Open that project and enter the code there.`,
+        'Open Project'
+      );
+      if (c) {
+        await openProjectFolder(sent.root, path.basename(sent.root));
+      }
+      return undefined;
+    }
+    try {
+      return await this.connect(code, { ...args, uri: root }, false);
+    } finally {
+      if (!had) {
+        // Opened only for this: it is not a project of this window.
+        await vscode.commands.executeCommand('git.close', root).then(undefined, () => undefined);
+      }
+    }
+  }
+
+  // ---- Invites you made, waiting for their answer ----
+
+  /** Invites not answered yet whose project is still where it was. */
+  private sent(): SentInvite[] {
+    return readSent(this.state.get(SENT)).filter((i) => {
+      const meta = readMeta(i.dir, i.id);
+      return meta?.role === 'invite' && !meta.host;
+    });
+  }
+
+  /** Those of the projects open in this window, for 30 days. */
+  private sentHere(): SentInvite[] {
+    const api = this.api;
+    const list = api ? this.sent().filter((i) => Date.now() - i.since < WAIT_FOR) : [];
+    return list.filter((i) => api!.repositories.some((r) => r.rootUri.fsPath === i.root && this.inWindow(api!, r)));
+  }
+
+  private async setSent(list: SentInvite[]): Promise<void> {
+    await this.state.update(SENT, list);
+    this.renderSent();
+  }
+
+  private renderSent(): void {
+    const n = this.sentHere().length;
+    if (!n) {
+      this.sentItem.hide();
+      return;
+    }
+    this.sentItem.text = `$(key) Waiting for ${n === 1 ? 'an answer code' : `${n} answer codes`}`;
+    this.sentItem.tooltip = 'Overtex: your co-author enters your invite code and sends you an answer code back. Click to enter it, or to copy the invite code again.';
+    this.sentItem.show();
+  }
+
+  /** The status item for sent invites. With `uri` (tests), only gives how many that project waits for. */
+  async openSent(args: SyncArgs): Promise<number | undefined> {
+    if (args.uri) {
+      return this.sent().filter((i) => i.root === args.uri!.fsPath).length;
+    }
+    const list = this.sentHere();
+    const when = (i: SentInvite) => new Date(i.since).toLocaleString();
+    const one =
+      list.length > 1
+        ? (
+            await vscode.window.showQuickPick(
+              list.map((i) => ({ label: `Invite made ${when(i)}`, description: path.basename(i.root), invite: i })).reverse(),
+              { title: 'Overtex: invites waiting for an answer code' }
+            )
+          )?.invite
+        : list[0];
+    if (!one) {
+      this.renderSent();
+      return undefined;
+    }
+    const c = await vscode.window.showInformationMessage(
+      `Overtex: the invite you made on ${when(one)} has no answer yet. Your co-author enters the invite code with "Overtex: Enter Invite Code" and sends you an answer code.`,
+      'Enter Answer Code',
+      'Copy Invite Code',
+      'Stop Reminding'
+    );
+    if (c === 'Enter Answer Code') {
+      await vscode.commands.executeCommand('overtex.enterInviteCode');
+    } else if (c === 'Copy Invite Code') {
+      await vscode.env.clipboard.writeText(one.code);
+      vscode.window.setStatusBarMessage('Overtex: invite code copied.', 4000);
+    } else if (c === 'Stop Reminding') {
+      // The answer still works, entered in its project.
+      await this.setSent(withoutSent(readSent(this.state.get(SENT)), one.id));
+    }
+    return undefined;
   }
 
   /** Makes a project folder for an invite, connects it and opens it. A folder nothing came of is removed again. */
@@ -752,9 +883,17 @@ class GitSync implements vscode.Disposable {
           }
         } else {
           result = name;
-          void vscode.window
-            .showInformationMessage(`Overtex: connected. You can now get changes from ${theirs}, and they from you.`, 'Get Changes')
-            .then((c) => c && vscode.commands.executeCommand('overtex.getChanges', { uri: repo.rootUri }));
+          await this.setSent(withoutSent(readSent(this.state.get(SENT)), code.id));
+          const project = path.basename(repo.rootUri.fsPath);
+          if (this.inWindow(this.api!, repo)) {
+            void vscode.window
+              .showInformationMessage(`Overtex: connected. You can now get changes from ${theirs}, and they from you.`, 'Get Changes')
+              .then((c) => c && vscode.commands.executeCommand('overtex.getChanges', { uri: repo.rootUri }));
+          } else {
+            void vscode.window
+              .showInformationMessage(`Overtex: connected ${project}, where you made the invite. It can now get changes from ${theirs}, and they from you.`, 'Open Project')
+              .then((c) => c && openProjectFolder(repo.rootUri.fsPath, project));
+          }
         }
       },
       { needsRemote: false }

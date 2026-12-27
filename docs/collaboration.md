@@ -65,7 +65,9 @@ Invite codes are for a co-author who keeps their own copy, on GitHub, GitLab or 
 
 1. **You** run **Overtex: Create Invite Code**. It copies a code with your copy's address and a new key made for this invite. Nothing is sent anywhere. Send the code to your co-author.
 2. **Your co-author** runs **Overtex: Enter Invite Code** and pastes it. They need no project of their own: Overtex makes a folder for it in `overtex.projectsFolder` (`~/Overtex` unless they change it). With a project already open, it asks whether to use that one or a new folder. Choose the open project only if it started from the same copy as yours: two projects that started separately cannot be combined. It then makes a private online copy for them, on GitHub or GitLab, wherever they already keep their projects, and asks them to confirm; a project that is online already keeps its copy. Overtex gives your key read-only access to their copy (a deploy key), adds your copy as one they get changes from, copies an **answer code** for them to send back, and opens the folder.
-3. **You** run **Enter Invite Code** with the answer code, in the project you made the invite in.
+3. **You** run **Enter Invite Code** with the answer code. It does not matter which project is open: Overtex connects the one you made the invite in.
+
+Until then your status bar shows **Waiting for an answer code** in that project, for 30 days. Click it to enter the answer, or to copy the invite code again.
 
 The invite does not let your co-author read your copy yet, so their new folder stays empty until you enter the answer. Meanwhile their status bar shows **Waiting for co-author**: click it to copy the answer code again or to check now. Overtex also checks on its own, and when it can read your copy, your files appear in the folder. A project that already has files is not changed: Overtex says that your changes can be fetched and offers **Get Changes**.
 
