@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2026-12-27)
 
 - **Enter Invite Code** no longer needs a project folder open. Overtex makes one in `overtex.projectsFolder`, connects it and opens it; with a project already open it asks which to use. A folder is not left behind if you cancel before your online copy is made, and entering the same invite again leads to the folder you have.
 - After you enter an invite, the status bar shows **Waiting for co-author** until your co-author enters your answer code. Click it to copy the answer code again or to check now. Overtex also checks on its own, and an empty project gets its files as soon as they can be read. **Get Changes** now says that your co-author still has to enter the answer code, instead of showing a git error.
