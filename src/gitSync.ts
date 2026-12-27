@@ -9,6 +9,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { API, GitExtension, Repository } from './types/git';
 import {
+  coauthorRef,
   commitMessage,
   describeGitError,
   isBuildOutput,
@@ -17,10 +18,11 @@ import {
   pushRemote,
   startingRef,
   syncStatus,
+  unrelatedHistories,
   withIgnoreLines,
 } from './shared/gitSync';
 import { GitHubClient, GitHubError, normalizeUsername, parseGitHubRemote, repoNameFor, validRepoName, type GitHubRepo } from './shared/github';
-import { CreatedProject, ForgeError } from './shared/forge';
+import { CreatedProject, ForgeError, tokenVerdict } from './shared/forge';
 import { CODEBERG_HOST_KEY, CODEBERG_WEB, GiteaClient } from './shared/gitea';
 import { GitLabClient, GitLabError, validProjectName } from './shared/gitlab';
 import { guessOwnHost, type HostEvidence, type HostGuess } from './ownHost';
@@ -52,6 +54,9 @@ import {
   type Host,
   type HostedRepo,
 } from './inviteCode';
+import { tellNoGit } from './tell';
+import { newProjectFolder, openProjectFolder, projectsBase } from './projectFolder';
+import { clearWaiting, readProblem, readWaiting, stillLooking, writeWaiting, type ReadProblem, type Waiting } from './waiting';
 
 export interface SyncArgs {
   /** A file or folder inside the repository; the active file's repository otherwise. */
@@ -82,13 +87,32 @@ export interface CodeArgs extends SyncArgs {
   forge?: Forge;
   /** With host: reach a new GitLab copy over ssh rather than https (tests). */
   ssh?: boolean;
+  /** The projects folder to make a new project in, instead of asking where it goes (end-to-end tests only). */
+  folder?: string;
 }
+
+/** An open project that waits for a co-author to enter its answer code. */
+interface WaitingProject {
+  repo: Repository;
+  dir: string;
+  waiting: Waiting;
+  /** What went wrong at the last look, for the status item; not set while it is only waiting. */
+  problem?: string;
+  /** Problems this window already warned about on its own. */
+  warned?: Set<string>;
+}
+
+/** How often Overtex looks whether a co-author let you in: while the window is in front, and when it comes back. */
+const WAITING_EVERY = 5 * 60_000;
+const WAITING_FOCUS_EVERY = 60_000;
 
 interface Deps {
   /** The main document's PDF, absolute, if there is a main document. */
   builtPdf: () => string | undefined;
   requireTrust: (action: string) => boolean;
   log: (text: string) => void;
+  /** Saves unsaved files without building for each; gives those that could not be saved. */
+  saveDocuments: (which: (d: vscode.TextDocument) => boolean) => Promise<vscode.TextDocument[]>;
   /** The status item is for LaTeX projects; other Git repositories in the window don't get it. */
   showStatus: () => boolean;
   onDidChangeShowStatus: vscode.Event<void>;
@@ -167,6 +191,22 @@ export function tokenKey(web: string): string {
 }
 
 
+/** Asks for an access token for a GitLab or Gitea server. Does not keep it. */
+export async function askToken(kind: Forge, web: string, purpose: string): Promise<string | undefined> {
+  const site = serverName({ kind, web });
+  const how =
+    kind === 'gitlab'
+      ? 'with the "api" scope (GitLab: Preferences > Access tokens)'
+      : 'with "repository" and "user" set to Read and Write (Settings > Applications > Generate New Token)';
+  const token = await vscode.window.showInputBox({
+    title: `Access token for ${site}`,
+    prompt: `${purpose}, Overtex needs an access token for ${web} ${how}. It is sent only to ${site}, and VS Code keeps it in its secret storage.`,
+    password: true,
+    ignoreFocusOut: true,
+  });
+  return token?.trim() || undefined;
+}
+
 /** An ed25519 key for `name` (host, or [host]:port) in your own known_hosts, if there is one. */
 function knownHostKey(name: string): Promise<string | undefined> {
   const file = (process.env.OVERTEX_E2E && process.env.OVERTEX_E2E_KNOWN_HOSTS) || path.join(os.homedir(), '.ssh', 'known_hosts');
@@ -205,11 +245,13 @@ export function registerGitSync(context: vscode.ExtensionContext, deps: Deps): v
   const sync = new GitSync(context, deps);
   context.subscriptions.push(
     sync,
-    vscode.commands.registerCommand('overtex.shareChanges', (args?: SyncArgs | vscode.Uri) => sync.share(asArgs(args))),
+    vscode.commands.registerCommand('overtex.shareChanges', (args?: CodeArgs | vscode.Uri) => sync.share(asArgs(args))),
     vscode.commands.registerCommand('overtex.getChanges', (args?: SyncArgs | vscode.Uri) => sync.get(asArgs(args))),
     vscode.commands.registerCommand('overtex.inviteCoauthor', (args?: InviteArgs | vscode.Uri) => sync.invite(asArgs(args))),
     vscode.commands.registerCommand('overtex.createInviteCode', (args?: CodeArgs | vscode.Uri) => sync.createInviteCode(asArgs(args))),
-    vscode.commands.registerCommand('overtex.enterInviteCode', (args?: CodeArgs | vscode.Uri) => sync.enterInviteCode(asArgs(args)))
+    vscode.commands.registerCommand('overtex.enterInviteCode', (args?: CodeArgs | vscode.Uri) => sync.enterInviteCode(asArgs(args))),
+    // The status item's command; not in the command palette.
+    vscode.commands.registerCommand('overtex.waitingForCoauthor', (args?: SyncArgs) => sync.openWaiting(asArgs(args)))
   );
   void sync.start();
 }
@@ -224,6 +266,13 @@ class GitSync implements vscode.Disposable {
   private repoListener: vscode.Disposable | undefined;
   private api: API | undefined;
   private busy = false;
+  private started = false;
+  private retry: vscode.Disposable | undefined;
+  private readonly waitingItem = vscode.window.createStatusBarItem('overtex.waiting', vscode.StatusBarAlignment.Left, 47);
+  /** Open projects waiting for a co-author, by root folder. */
+  private readonly waiting = new Map<string, WaitingProject>();
+  private lastLook = 0;
+  private looking = false;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -231,15 +280,28 @@ class GitSync implements vscode.Disposable {
   ) {
     this.item.name = 'Overtex Sync';
     this.item.command = 'overtex.shareChanges';
+    this.waitingItem.name = 'Overtex Waiting for Co-author';
+    this.waitingItem.command = 'overtex.waitingForCoauthor';
+    this.disposables.push(this.waitingItem);
     this.disposables.push(deps.onDidChangeShowStatus(() => this.render()));
   }
 
   /** Waits for the Git extension in the background and keeps the status item current. */
   async start(): Promise<void> {
     const api = await this.gitApi();
-    if (!api) {
+    if (this.started) {
       return;
     }
+    if (!api) {
+      // The Git extension is off until the workspace is trusted, as a folder Overtex just made may be.
+      if (!this.retry) {
+        this.retry = vscode.extensions.onDidChange(() => void this.start());
+        this.disposables.push(this.retry, vscode.workspace.onDidGrantWorkspaceTrust(() => void this.start()));
+      }
+      return;
+    }
+    this.started = true;
+    this.startWaiting(api);
     this.disposables.push(
       api.onDidOpenRepository(() => this.watch()),
       api.onDidCloseRepository(() => this.watch()),
@@ -328,7 +390,7 @@ class GitSync implements vscode.Disposable {
 
   // ---- Commands ----
 
-  async share(args: SyncArgs): Promise<void> {
+  async share(args: CodeArgs): Promise<void> {
     await this.run('Sharing changes', args, async (repo, branch) => {
       if (changeCount(repo)) {
         await this.offerIgnore(repo);
@@ -339,10 +401,21 @@ class GitSync implements vscode.Disposable {
         await this.withIdentity(repo, () => repo.commit(message, { all: true, postCommitCommand: null }));
       }
       const warnings = await this.getAll(repo, branch);
+      if (!ownRemotes(repo).length) {
+        if (!repo.state.HEAD?.commit) {
+          throw new Refusal('there is nothing to share yet. Add a file to the project first.');
+        }
+        const own = await this.makeOwnCopy(repo, repo.state.HEAD.name ?? branch, args, 'This project has no online copy yet.');
+        const text = `Overtex: the project is online, in your private copy ${own.repo.path} on ${serverName(own.server)}. To let a co-author in, use Invite Co-author (GitHub) or Create Invite Code.`;
+        void (warnings.length ? vscode.window.showWarningMessage(`${text} But ${warnings.join('; ')}`) : vscode.window.showInformationMessage(text));
+        return;
+      }
       const remote = await this.chooseRemote(repo);
-      await repo.push(remote, repo.state.HEAD?.name ?? branch, !repo.state.HEAD?.upstream);
-      done(`changes shared to ${remote}`, warnings);
-    });
+      const head = repo.state.HEAD;
+      const nothing = head?.upstream?.remote === remote && head.ahead === 0;
+      await repo.push(remote, head?.name ?? branch, !head?.upstream);
+      done(nothing ? 'nothing new to share' : `changes shared to ${remote}`, warnings);
+    }, { needsRemote: false });
   }
 
   async get(args: SyncArgs): Promise<void> {
@@ -426,43 +499,172 @@ class GitSync implements vscode.Disposable {
   }
 
   /**
-   * Enters a co-author's code. An invite: gives them read access to your copy, adds theirs as a copy you
-   * get changes from, and makes the answer code. An answer: the same for the invite you made.
+   * Overtex: Enter Invite Code. An invite needs no open project: Overtex makes a folder for it in your
+   * projects folder and opens it. With a project open it asks which of the two you mean.
    */
   async enterInviteCode(args: CodeArgs): Promise<string | undefined> {
+    if (!this.deps.requireTrust('Entering an invite code')) {
+      return undefined;
+    }
+    const text =
+      args.code ??
+      (await vscode.window.showInputBox({
+        title: 'Enter Invite Code',
+        prompt: 'Paste the code your co-author sent you.',
+        placeHolder: 'overtex-invite:… or overtex-join:…',
+        ignoreFocusOut: true,
+        validateInput: (v) => {
+          if (!v.trim()) {
+            return undefined;
+          }
+          try {
+            parseCode(v);
+            return undefined;
+          } catch (err) {
+            return (err as Error).message;
+          }
+        },
+      }));
+    if (!text?.trim()) {
+      return undefined;
+    }
+    let code: Code;
+    try {
+      code = parseCode(text);
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Overtex: ${(err as Error).message}`);
+      return undefined;
+    }
+    if (args.uri) {
+      return this.connect(code, args, false);
+    }
+    const open = vscode.workspace.workspaceFolders?.[0];
+    if (code.kind === 'join') {
+      if (!open) {
+        void vscode.window.showWarningMessage(
+          'Overtex: this is an answer to an invite you made. Open the project you made the invite in (File > Open Folder…) and enter the code there.'
+        );
+        return undefined;
+      }
+      return this.connect(code, args, false);
+    }
+    // Only the end-to-end tests may choose the folder.
+    const base = projectsBase(process.env.OVERTEX_E2E ? args.folder : undefined);
+    if (open && !(process.env.OVERTEX_E2E && args.folder)) {
+      const picked = await vscode.window.showQuickPick(
+        [
+          { label: '$(new-folder) A new folder', description: base, detail: "Starts from your co-author's files", fresh: true },
+          { label: `$(folder-opened) The open project, ${open.name}`, detail: 'Only if it started from the same copy as theirs', fresh: false },
+        ],
+        { title: `Where should ${code.repo.path} go?`, ignoreFocusOut: true }
+      );
+      if (!picked) {
+        return undefined;
+      }
+      if (!picked.fresh) {
+        return this.connect(code, args, false);
+      }
+    }
+    try {
+      return await this.enterInNewFolder(code, args, base);
+    } catch (err) {
+      this.deps.log(`Making a project folder failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      void vscode.window.showErrorMessage(`Overtex: could not set up the project folder: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  }
+
+  /** Makes a project folder for an invite, connects it and opens it. A folder nothing came of is removed again. */
+  private async enterInNewFolder(code: Code, args: CodeArgs, base: string): Promise<string | undefined> {
+    const label = `${code.repo.path} on ${hostName(code.repo.host)}`;
+    const name = code.repo.path.split('/').pop()!;
+    const before = joinedFolder(base, name, code.repo);
+    if (before) {
+      const c = await vscode.window.showInformationMessage(`Overtex: you already entered an invite for ${label}. The project is in ${before}.`, 'Open Folder');
+      if (c) {
+        await openProjectFolder(before, label);
+      }
+      return undefined;
+    }
+    const api = await this.gitApi();
+    if (!api) {
+      tellNoGit();
+      return undefined;
+    }
+    const target = newProjectFolder(name, base);
+    fs.mkdirSync(target);
+    let repo: Repository | undefined;
+    let result: string | undefined;
+    let removed = false;
+    try {
+      repo = await this.initFolder(api, target);
+      result = await this.connect(code, { ...args, uri: vscode.Uri.file(target) }, true);
+    } finally {
+      // Cancelled, refused or failed, and the reason is on screen. Without an online copy yet, nothing is lost.
+      removed = !result && (await this.removeUnused(target, repo));
+    }
+    if (result) {
+      await openProjectFolder(target, label);
+      return result;
+    }
+    if (removed) {
+      return undefined;
+    }
+    const c = await vscode.window.showWarningMessage(
+      `Overtex: the project is not connected to ${label} yet. Its folder ${target} is still there: open it and enter the invite code again.`,
+      'Open Folder'
+    );
+    if (c) {
+      await openProjectFolder(target, label);
+    }
+    return undefined;
+  }
+
+  /**
+   * Starts a project in a new folder outside the open one. Not with the Git extension's own init: that
+   * makes the repository but does not open one outside the workspace, and gives nothing back.
+   */
+  private async initFolder(api: API, target: string): Promise<Repository> {
+    await new Promise<void>((resolve, reject) => {
+      execFile(api.git.path, ['init', '-q'], { cwd: target }, (err, _stdout, stderr) => (err ? reject(new Error(stderr.trim() || err.message)) : resolve()));
+    });
+    const repo = await api.openRepository(vscode.Uri.file(target));
+    if (!repo) {
+      throw new Error(`Git did not open ${target}. If VS Code asked whether you trust that folder, choose Yes and enter the code again.`);
+    }
+    return repo;
+  }
+
+  /** Removes a folder Overtex just made, only if it has no online copy and nothing in it but .git. */
+  private async removeUnused(target: string, repo: Repository | undefined): Promise<boolean> {
+    try {
+      const remotes = repo ? await this.git(repo, ['remote']) : '';
+      if (remotes.trim() || fs.readdirSync(target).some((f) => f !== '.git')) {
+        return false;
+      }
+      if (repo) {
+        // So that the Git extension does not go on asking about a folder that is gone.
+        await vscode.commands.executeCommand('git.close', repo.rootUri).then(undefined, () => undefined);
+      }
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      return true;
+    } catch (err) {
+      this.deps.log(`Could not remove ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return false;
+    }
+  }
+
+  /**
+   * Connects a project with a co-author's. An invite: gives them read access to your copy, adds theirs as
+   * a copy you get changes from, and makes the answer code. An answer: the same for the invite you made.
+   * `fresh`: the project was just made for this invite, and the window that opens it says what is next.
+   */
+  private async connect(code: Code, args: CodeArgs, fresh: boolean): Promise<string | undefined> {
     let result: string | undefined;
     await this.run(
       'Entering an invite code',
       args,
       async (repo, branch) => {
-        const text =
-          args.code ??
-          (await vscode.window.showInputBox({
-            title: 'Enter Invite Code',
-            prompt: 'Paste the code your co-author sent you.',
-            placeHolder: 'overtex-invite:… or overtex-join:…',
-            ignoreFocusOut: true,
-            validateInput: (v) => {
-              if (!v.trim()) {
-                return undefined;
-              }
-              try {
-                parseCode(v);
-                return undefined;
-              } catch (err) {
-                return (err as Error).message;
-              }
-            },
-          }));
-        if (!text?.trim()) {
-          throw new Stop();
-        }
-        let code: Code;
-        try {
-          code = parseCode(text);
-        } catch (err) {
-          throw new Refusal((err as Error).message);
-        }
         const dir = await this.overtexDir(repo);
         await this.checkSshCommand(repo);
         const theirs = `${code.repo.path} on ${hostName(code.repo.host)}`;
@@ -479,6 +681,21 @@ class GitSync implements vscode.Disposable {
             throw new Refusal(
               `this invite code was already answered for ${meta.path ?? 'another copy'}. Make a new invite code for each co-author.`
             );
+          }
+        }
+
+        if (code.kind === 'invite' && !args.yes && (repo.state.HEAD?.commit || changeCount(repo))) {
+          // Said before an online copy is made: two projects that started apart cannot be combined.
+          const go = await vscode.window.showWarningMessage(
+            `Did this project start from the same copy as ${theirs}?`,
+            {
+              modal: true,
+              detail: `This project already has files of its own. If it started separately, Overtex cannot combine the two. In that case cancel, enter the code again and choose "A new folder".`,
+            },
+            'Yes, Connect'
+          );
+          if (!go) {
+            throw new Stop();
           }
         }
 
@@ -526,9 +743,13 @@ class GitSync implements vscode.Disposable {
         if (code.kind === 'invite') {
           result = encodeCode({ kind: 'join', repo: own.repo, key: readKey!, id: code.id });
           await vscode.env.clipboard.writeText(result);
-          void vscode.window.showInformationMessage(
-            `Overtex: ${theirs} can now get your changes. Answer code copied: send it back to your co-author. Once they enter it, Get Changes brings in theirs.`
-          );
+          // Nothing of theirs can be read until they enter the answer: remember that, and the answer.
+          const waiting: Waiting = { remote: name, label: theirs, answer: result, since: Date.now(), told: !fresh };
+          writeWaiting(dir, waiting);
+          if (!fresh) {
+            this.waitFor({ repo, dir, waiting });
+            this.tellWaiting(waiting);
+          }
         } else {
           result = name;
           void vscode.window
@@ -541,6 +762,254 @@ class GitSync implements vscode.Disposable {
     return result;
   }
 
+  // ---- Waiting for a co-author to enter the answer code ----
+
+  private startWaiting(api: API): void {
+    // The end-to-end tests check every request: they look only when the command runs.
+    if (process.env.OVERTEX_E2E) {
+      return;
+    }
+    const find = async (repo: Repository) => {
+      const found = this.inWindow(api, repo) ? await this.waitingIn(repo) : undefined;
+      if (!found) {
+        return;
+      }
+      this.waitFor(found);
+      if (!found.waiting.told) {
+        found.waiting.told = true;
+        writeWaiting(found.dir, found.waiting);
+        this.tellWaiting(found.waiting);
+      }
+      void this.look(0);
+    };
+    api.repositories.forEach((r) => void find(r));
+    const timer = setInterval(() => vscode.window.state.focused && void this.look(WAITING_EVERY / 2), WAITING_EVERY);
+    this.disposables.push(
+      { dispose: () => clearInterval(timer) },
+      api.onDidOpenRepository((r) => void find(r)),
+      api.onDidCloseRepository((r) => {
+        this.waiting.delete(r.rootUri.fsPath);
+        this.renderWaiting();
+      }),
+      vscode.window.onDidChangeWindowState((s) => s.focused && void this.look(WAITING_FOCUS_EVERY))
+    );
+  }
+
+  /** Whether the project is one this window has open, not one the Git extension opened for a single file. */
+  private inWindow(api: API, repo: Repository): boolean {
+    return (
+      !!vscode.workspace.getWorkspaceFolder(repo.rootUri) ||
+      !!vscode.workspace.workspaceFolders?.some((f) => f.uri.scheme === repo.rootUri.scheme && api.getRepository(f.uri)?.rootUri.fsPath === repo.rootUri.fsPath)
+    );
+  }
+
+  private async waitingIn(repo: Repository): Promise<WaitingProject | undefined> {
+    const dir = await this.overtexDir(repo).catch(() => undefined);
+    const waiting = dir && readWaiting(dir);
+    return waiting ? { repo, dir, waiting } : undefined;
+  }
+
+  private waitFor(p: WaitingProject): void {
+    this.waiting.set(p.repo.rootUri.fsPath, p);
+    this.renderWaiting();
+  }
+
+  private doneWaiting(p: WaitingProject): void {
+    clearWaiting(p.dir);
+    this.waiting.delete(p.repo.rootUri.fsPath);
+    this.renderWaiting();
+  }
+
+  private renderWaiting(): void {
+    const [first] = this.waiting.values();
+    if (!first) {
+      this.waitingItem.hide();
+      return;
+    }
+    this.waitingItem.text = `$(${first.problem ? 'warning' : 'watch'}) Waiting for co-author`;
+    this.waitingItem.tooltip = `${first.problem ? `Overtex: ${first.problem}\n\n` : ''}Overtex: ${first.waiting.label} opens to you once your co-author enters your answer code. Click to copy the code again or to check now.`;
+    this.waitingItem.show();
+  }
+
+  private tellWaiting(w: Waiting): void {
+    void vscode.window
+      .showInformationMessage(
+        `Overtex: one step left. Send the answer code (it is copied) back to your co-author. Once they enter it, you can get the files of ${w.label}; Overtex keeps looking and tells you.`,
+        'Copy Answer Code'
+      )
+      .then((c) => c && vscode.env.clipboard.writeText(w.answer));
+  }
+
+  /** The waiting status item: copy the answer code again, or look now. With `uri` (tests), looks at that project. */
+  async openWaiting(args: SyncArgs): Promise<boolean> {
+    if (args.uri) {
+      const api = await this.gitApi();
+      const repo = api && this.repoFor(api, args.uri);
+      const p = repo && (await this.waitingIn(repo));
+      return !!p && this.lookAt(p, true);
+    }
+    const [p] = this.waiting.values();
+    if (!p) {
+      return false;
+    }
+    const c = await vscode.window.showInformationMessage(
+      `Overtex: ${p.waiting.label} opens to you once your co-author enters your answer code (Overtex: Enter Invite Code).`,
+      'Copy Answer Code',
+      'Check Now'
+    );
+    if (c === 'Copy Answer Code') {
+      await vscode.env.clipboard.writeText(p.waiting.answer);
+      vscode.window.setStatusBarMessage('Overtex: answer code copied.', 4000);
+      return false;
+    }
+    if (c !== 'Check Now') {
+      return false;
+    }
+    if (this.busy) {
+      void vscode.window.showInformationMessage('Overtex: already syncing. Wait for it to finish.');
+      return false;
+    }
+    try {
+      const open = await this.lookAt(p, true);
+      if (!open && !p.problem && this.waiting.has(p.repo.rootUri.fsPath)) {
+        void vscode.window.showInformationMessage(
+          `Overtex: ${p.waiting.label} cannot be read yet. Ask your co-author whether they entered your answer code.`
+        );
+      }
+      return open;
+    } catch (err) {
+      this.lookFailed(p, err, true);
+      return false;
+    }
+  }
+
+  /** A background look at every waiting project, unless the last one was under `every` ms ago. */
+  private async look(every: number): Promise<void> {
+    if (this.looking || Date.now() - this.lastLook < every) {
+      return;
+    }
+    this.looking = true;
+    this.lastLook = Date.now();
+    try {
+      for (const p of [...this.waiting.values()]) {
+        if (!stillLooking(p.waiting, Date.now())) {
+          this.problem(p, `your co-author has not entered your answer code for ${p.waiting.label} in 30 days, so Overtex stopped checking on its own. Send it again, or ask for a new invite.`, false);
+          continue;
+        }
+        try {
+          await this.lookAt(p, false);
+        } catch (err) {
+          this.lookFailed(p, err, false);
+        }
+      }
+    } finally {
+      this.looking = false;
+    }
+  }
+
+  private lookFailed(p: WaitingProject, err: unknown, asked: boolean): void {
+    this.deps.log(`Looking for a co-author's copy failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    this.problem(p, `could not check ${p.waiting.label}: ${describeGitError(err)}`, asked);
+  }
+
+  /**
+   * Shows a problem with a waiting project in its status item, and as a warning: each time you `asked`,
+   * else once per window. `quiet` problems (no internet) only warn when you asked.
+   */
+  private problem(p: WaitingProject, text: string, asked: boolean, quiet = false): void {
+    p.problem = text;
+    this.renderWaiting();
+    p.warned ??= new Set();
+    if (asked || (!quiet && !p.warned.has(text))) {
+      p.warned.add(text);
+      void vscode.window
+        .showWarningMessage(`Overtex: ${text}`, 'Copy Answer Code')
+        .then((c) => c && vscode.env.clipboard.writeText(p.waiting.answer));
+    }
+  }
+
+  /**
+   * Whether the co-author's copy can be read now. If so, an empty project gets their files; one with work
+   * of its own is only told, since getting changes combines them with yours.
+   */
+  private async lookAt(p: WaitingProject, asked: boolean): Promise<boolean> {
+    const { repo, waiting } = p;
+    if (this.busy || !vscode.workspace.isTrusted) {
+      return false;
+    }
+    await repo.status();
+    if (!readWaiting(p.dir) || !repo.state.remotes.some((r) => r.name === waiting.remote && r.pushUrl === READ_ONLY_PUSH_URL)) {
+      // Another window was first, or the co-author was removed from the project.
+      this.doneWaiting(p);
+      return false;
+    }
+    const found = await this.canRead(repo, waiting.remote);
+    if (found === 'offline') {
+      this.problem(p, `could not reach the server of ${waiting.label}. Check your internet connection.`, asked, true);
+      return false;
+    }
+    if (found === 'hostkey') {
+      this.problem(p, `the server of ${waiting.label} did not show the ssh key Overtex expects, so nothing was sent to it. Ask your co-author for a new invite code, or your server's admin about the key.`, asked);
+      return false;
+    }
+    if (typeof found === 'object') {
+      this.problem(p, `could not check ${waiting.label}: ${found.message}`, asked);
+      return false;
+    }
+    p.problem = undefined;
+    this.renderWaiting();
+    if (found === 'waiting' || this.busy) {
+      return false;
+    }
+    if (repo.state.HEAD?.commit || changeCount(repo)) {
+      this.doneWaiting(p);
+      void vscode.window
+        .showInformationMessage(`Overtex: you can now get changes from ${waiting.label}.`, 'Get Changes')
+        .then((c) => c && this.get({ uri: repo.rootUri }));
+      return true;
+    }
+    await this.get({ uri: repo.rootUri });
+    await repo.status();
+    if (repo.state.HEAD?.commit) {
+      void vscode.window.showInformationMessage(`Overtex: the files of ${waiting.label} are here. Share Changes sends your edits to your own copy.`);
+    }
+    return true;
+  }
+
+  /**
+   * Whether a co-author remote answers and has something in it, or why not. Asks nothing: no password
+   * or key prompts.
+   */
+  private async canRead(repo: Repository, remote: string): Promise<'open' | Exclude<ReadProblem, 'other'> | { message: string }> {
+    const ssh = (await this.git(repo, ['config', '--local', '--get', 'core.sshCommand']).catch(() => '')).trim();
+    if (!ssh || !isOurSshCommand(ssh)) {
+      return { message: "the project's Git ssh command (core.sshCommand) was changed. Remove it and enter the invite code again." };
+    }
+    return new Promise((resolve) => {
+      execFile(
+        this.api!.git.path,
+        ['ls-remote', '--heads', remote],
+        {
+          cwd: repo.rootUri.fsPath,
+          timeout: 30_000,
+          // English messages, so that readProblem can tell them apart.
+          env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: `${ssh} -o BatchMode=yes -o ConnectTimeout=15` },
+        },
+        (err, stdout, stderr) => {
+          if (!err) {
+            resolve(stdout.trim() ? 'open' : 'waiting');
+            return;
+          }
+          const why = err.killed ? 'offline' : readProblem(stderr);
+          if (why !== 'waiting') {
+            this.deps.log(`Checking ${remote}: ${stderr.trim() || err.message}\n`);
+          }
+          resolve(why === 'other' ? { message: describeGitError(Object.assign(new Error(stderr || err.message), { stderr })) } : why);
+        }
+      );
+    });
+  }
+
   /** Gives a co-author's public key read-only access to your own copy. */
   private async addDeployKey(own: OwnCopy, key: string, title: string): Promise<void> {
     if (own.server.kind === 'github') {
@@ -551,16 +1020,40 @@ class GitSync implements vscode.Disposable {
     await this.withForge(own.server, 'To give your co-author read access', (c) => c.addDeployKey(own.repo.path, title, key));
   }
 
-  /** Runs a server's calls; a token the server rejects is forgotten, so the next try asks for a new one. */
+  /**
+   * Runs a server's calls. A token is kept once the server took it. One the server does not know is
+   * forgotten; one it does not let do this can be replaced on the spot, as it may lack a permission.
+   */
   private async withForge<T>(server: { kind: Forge; web: string }, purpose: string, fn: (c: ForgeClient) => Promise<T>): Promise<T> {
-    const client = await this.forgeClient(server, purpose);
-    try {
-      return await fn(client);
-    } catch (err) {
-      if (err instanceof ForgeError && err.status === 401) {
-        await this.context.secrets.delete(tokenKey(server.web));
+    const key = tokenKey(server.web);
+    let replace = false;
+    for (;;) {
+      const { client, fresh } = await this.forgeClient(server, purpose, replace);
+      let failed: unknown;
+      let result: T | undefined;
+      try {
+        result = await fn(client);
+      } catch (err) {
+        failed = err;
       }
-      throw err;
+      const verdict = tokenVerdict(failed instanceof ForgeError ? failed.status : failed ? 0 : undefined);
+      if (verdict === 'forget') {
+        await this.context.secrets.delete(key);
+      } else if (verdict === 'keep' && fresh) {
+        await this.context.secrets.store(key, fresh);
+      }
+      if (!failed) {
+        return result as T;
+      }
+      if (verdict === 'ask' && !process.env.OVERTEX_E2E) {
+        const c = await vscode.window.showWarningMessage((failed as ForgeError).message, { modal: true }, 'Enter a New Token');
+        if (!c) {
+          throw new Stop();
+        }
+        replace = true;
+        continue;
+      }
+      throw failed;
     }
   }
 
@@ -569,37 +1062,25 @@ class GitSync implements vscode.Disposable {
    * server's access token kept in VS Code's secret storage (asked for once). A token only ever goes to
    * the server it was given for; `web` comes from your own remote or what you typed, never from a
    * co-author's code. Under the end-to-end tests only, OVERTEX_E2E_GITLAB_API and OVERTEX_E2E_GITEA_API
-   * point every server of that kind at a local fake.
+   * point every server of that kind at a local fake. `replace`: ask for a token even if one is kept.
+   * `fresh` is a token just typed, not kept yet.
    */
-  private async forgeClient({ kind, web }: { kind: Forge; web: string }, purpose: string): Promise<ForgeClient> {
+  private async forgeClient({ kind, web }: { kind: Forge; web: string }, purpose: string, replace: boolean): Promise<{ client: ForgeClient; fresh?: string }> {
     const make = (token: string, base?: string): ForgeClient =>
       kind === 'gitlab' ? new GitLabClient(token, fetch, base ?? `${web}/api/v4`) : new GiteaClient(token, fetch, base ?? `${web}/api/v1`);
     const fake = process.env.OVERTEX_E2E && (kind === 'gitlab' ? process.env.OVERTEX_E2E_GITLAB_API : process.env.OVERTEX_E2E_GITEA_API);
     if (fake) {
-      return make('e2e', fake);
+      return { client: make('e2e', fake) };
     }
-    const key = tokenKey(web);
-    const site = serverName({ kind, web });
-    const how =
-      kind === 'gitlab'
-        ? 'with the "api" scope (GitLab: Preferences > Access tokens)'
-        : 'with "repository" and "user" set to Read and Write (Settings > Applications > Generate New Token)';
-    let token = await this.context.secrets.get(key);
-    if (!token) {
-      token = (
-        await vscode.window.showInputBox({
-          title: `Access token for ${site}`,
-          prompt: `${purpose}, Overtex needs an access token for ${web} ${how}. It is sent only to ${site}, and VS Code keeps it in its secret storage.`,
-          password: true,
-          ignoreFocusOut: true,
-        })
-      )?.trim();
-      if (!token) {
-        throw new Stop();
-      }
-      await this.context.secrets.store(key, token);
+    const kept = replace ? undefined : await this.context.secrets.get(tokenKey(web));
+    if (kept) {
+      return { client: make(kept) };
     }
-    return make(token);
+    const fresh = await askToken(kind, web, purpose);
+    if (!fresh) {
+      throw new Stop();
+    }
+    return { client: make(fresh), fresh };
   }
 
   /** The Git servers of your own you told Overtex about (never a secret: addresses and host keys), and Codeberg. */
@@ -900,6 +1381,14 @@ class GitSync implements vscode.Disposable {
       if (name === undefined) {
         throw new Stop();
       }
+      // Everything that asks you something comes before the online copy is made, so that stopping here
+      // leaves no empty one behind.
+      await repo.status();
+      if (changeCount(repo)) {
+        await this.offerIgnore(repo);
+        await this.withIdentity(repo, () => repo.commit(commitMessage(args.message ?? '') ?? 'Update', { all: true, postCommitCommand: null }));
+        await repo.status();
+      }
       try {
         let made: HostedRepo;
         let url: string;
@@ -931,18 +1420,14 @@ class GitSync implements vscode.Disposable {
         try {
           await repo.status();
           // A new, empty project: nothing to send yet. Share Changes sends the first version.
-          if (repo.state.HEAD?.commit || changeCount(repo)) {
-            if (changeCount(repo) || !repo.state.HEAD?.commit) {
-              await this.offerIgnore(repo);
-              await this.withIdentity(repo, () => repo.commit(commitMessage(args.message ?? '') ?? 'Update', { all: true, postCommitCommand: null }));
-            }
-            await repo.push(remote, branch, true);
+          if (repo.state.HEAD?.commit) {
+            await this.sendFirst(repo, remote, branch, made.path, args.repoName === undefined);
           }
         } catch (err) {
           // Not sent: drop the remote, so nobody is let in to an empty copy.
           await this.git(repo, ['remote', 'remove', remote]).catch(() => undefined);
           void vscode.window.showWarningMessage(
-            `Overtex: the project was not sent to ${made.path}, which is still empty on ${site}. Try again and pick that name, or delete it on ${site}.`
+            `Overtex: the project was not sent to ${made.path}, which is still empty on ${site}. Delete it there, or pick another name when you try again.`
           );
           throw err;
         }
@@ -962,6 +1447,23 @@ class GitSync implements vscode.Disposable {
     }
   }
 
+  /** The first push to a copy just made. If it fails, offers to try again: the copy is there, and empty. */
+  private async sendFirst(repo: Repository, remote: string, branch: string, where: string, ask: boolean): Promise<void> {
+    for (;;) {
+      try {
+        await repo.push(remote, branch, true);
+        return;
+      } catch (err) {
+        const again =
+          ask &&
+          (await vscode.window.showWarningMessage(`Your copy ${where} is made, but the project could not be sent to it.`, { modal: true, detail: describeGitError(err) }, 'Try Again'));
+        if (!again) {
+          throw err;
+        }
+      }
+    }
+  }
+
   private async run(
     title: string,
     args: SyncArgs,
@@ -972,18 +1474,23 @@ class GitSync implements vscode.Disposable {
       return;
     }
     if (this.busy) {
-      void vscode.window.showInformationMessage('Overtex: already syncing. Wait for it to finish.');
+      void vscode.window.showInformationMessage('Overtex: already syncing. Wait for it to finish, or answer its question first.');
       return;
     }
     const api = await this.gitApi();
     if (!api) {
-      void vscode.window.showErrorMessage('Overtex: sharing needs the built-in Git extension. Install Git and make sure "git.enabled" is on.');
+      tellNoGit();
       return;
     }
     this.busy = true;
     this.render();
     try {
       const repo = await this.ensureRepo(api, args.uri);
+      // What you see in the editor is what is shared, and what a co-author's changes are combined with.
+      const unsaved = await this.deps.saveDocuments((d) => api.getRepository(d.uri)?.rootUri.toString() === repo.rootUri.toString());
+      if (unsaved.length) {
+        throw new Refusal(`${unsaved.map((d) => path.basename(d.fileName)).join(', ')} could not be saved, so nothing was done. Save it and try again.`);
+      }
       await repo.status();
       if (repo.state.rebaseCommit) {
         void vscode.window.showWarningMessage('Overtex: a Git rebase is in progress. Finish or abort it in Source Control first.');
@@ -997,11 +1504,15 @@ class GitSync implements vscode.Disposable {
       }
       if (needsRemote && !repo.state.remotes.length) {
         const choice = await vscode.window.showWarningMessage(
-          'Overtex: this project has no online copy to share with yet. Add one (for example a GitHub or GitLab repository).',
-          'Add Online Copy'
+          'This project has no online copy to get changes from.',
+          // Modal: a notification that slips away would leave every sharing command waiting for it.
+          { modal: true, detail: 'Share Changes puts it online. If a co-author sent you an invite code, enter it instead.' },
+          'Share Changes',
+          'Enter Invite Code'
         );
         if (choice) {
-          void vscode.commands.executeCommand('git.addRemote');
+          // Once this run is over: it holds the busy flag.
+          setTimeout(() => void vscode.commands.executeCommand(choice === 'Share Changes' ? 'overtex.shareChanges' : 'overtex.enterInviteCode', repo.rootUri), 0);
         }
         throw new Stop();
       }
@@ -1033,7 +1544,8 @@ class GitSync implements vscode.Disposable {
       throw new Stop();
     }
     const choice = await vscode.window.showInformationMessage(
-      `Overtex: "${folder.name}" is not set up for sharing yet. Set it up? This starts keeping versions of your files with Git.`,
+      `"${folder.name}" is not set up for sharing yet. Set it up?`,
+      { modal: true, detail: 'This starts keeping versions of your files with Git.' },
       'Set Up'
     );
     if (!choice) {
@@ -1049,11 +1561,20 @@ class GitSync implements vscode.Disposable {
   /** Fetches every remote and combines each remote's copy of the branch into yours. */
   private async getAll(repo: Repository, branch: string): Promise<string[]> {
     const warnings: string[] = [];
+    const waiting = await this.waitingIn(repo);
     for (const remote of repo.state.remotes) {
       try {
         await repo.fetch({ remote: remote.name });
       } catch (err) {
-        warnings.push(`could not get changes from ${remote.name}: ${describeGitError(err)}`);
+        warnings.push(
+          remote.name === waiting?.waiting.remote
+            ? `${waiting.waiting.label} cannot be read yet: your co-author still has to enter your answer code`
+            : `could not get changes from ${remote.name}: ${describeGitError(err)}`
+        );
+        continue;
+      }
+      if (waiting && remote.name === waiting.waiting.remote && (await this.git(repo, ['for-each-ref', `refs/remotes/${remote.name}/`])).trim()) {
+        this.doneWaiting(waiting);
       }
     }
     const remoteBranches = new Set((await repo.getBranches({ remote: true })).map((r) => r.name).filter((n): n is string => !!n));
@@ -1071,10 +1592,19 @@ class GitSync implements vscode.Disposable {
       }
     }
     for (const remote of repo.state.remotes) {
-      const ref = `${remote.name}/${branch}`;
-      if (!remoteBranches.has(ref) || !repo.state.HEAD?.commit) {
+      if (!repo.state.HEAD?.commit) {
         continue;
       }
+      const theirs = remote.pushUrl === READ_ONLY_PUSH_URL;
+      const found = theirs ? coauthorRef([...remoteBranches], remote.name, branch) : remoteBranches.has(`${remote.name}/${branch}`) ? { ref: `${remote.name}/${branch}` } : undefined;
+      if (!found) {
+        continue;
+      }
+      if ('others' in found) {
+        warnings.push(`${remote.name} has no "${branch}" version, only ${found.others.join(', ')}, so its changes were left out`);
+        continue;
+      }
+      const ref = found.ref;
       try {
         await this.git(repo, ['merge', '--no-edit', ref]);
       } catch (err) {
@@ -1083,6 +1613,13 @@ class GitSync implements vscode.Disposable {
         if (unmerged.length) {
           await showConflicts(unmerged, `You and a co-author (${remote.name}) changed the same lines. Choose which version to keep in each marked file, save, then run Share Changes again.`);
           throw new Stop();
+        }
+        if (theirs && unrelatedHistories(err)) {
+          // Not a reason to stop you from sending your own work to your own copy.
+          warnings.push(
+            `the project of ${remote.name} started separately from yours, so the two cannot be combined. To work on theirs, ask for a new invite code and choose "A new folder" when you enter it`
+          );
+          continue;
         }
         throw err;
       }
@@ -1143,10 +1680,10 @@ class GitSync implements vscode.Disposable {
     });
   }
 
-  /** Runs git for a local operation (no network, so no credentials needed). */
+  /** Runs git for a local operation (no network, so no credentials needed), with English messages. */
   private git(repo: Repository, args: string[]): Promise<string> {
     return new Promise((resolve, reject) => {
-      execFile(this.api!.git.path, args, { cwd: repo.rootUri.fsPath, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+      execFile(this.api!.git.path, args, { cwd: repo.rootUri.fsPath, env: { ...process.env, LC_ALL: 'en_US.UTF-8', LANG: 'en_US.UTF-8', GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
         if (err) {
           reject(Object.assign(new Error(stderr || err.message), { stderr }));
         } else {
@@ -1162,7 +1699,7 @@ class GitSync implements vscode.Disposable {
     if (remote) {
       return remote;
     }
-    const picked = await vscode.window.showQuickPick(names, { placeHolder: 'Which online copy is yours? Overtex sends your changes there.' });
+    const picked = await vscode.window.showQuickPick(names, { placeHolder: 'Which online copy is yours? Overtex sends your changes there.', ignoreFocusOut: true });
     if (!picked) {
       throw new Stop();
     }
@@ -1312,6 +1849,25 @@ interface KeyMeta {
   hostKey?: string;
 }
 
+/** The project folder that already entered an invite for this copy, if there is one in the projects folder. */
+function joinedFolder(base: string, name: string, target: HostedRepo): string | undefined {
+  for (let n = 1; n < 1000; n++) {
+    const folder = path.join(base, n === 1 ? name : `${name}-${n}`);
+    if (!fs.existsSync(folder)) {
+      return undefined;
+    }
+    const dir = path.join(folder, '.git', 'overtex');
+    const keys = path.join(dir, 'keys');
+    for (const file of fs.existsSync(keys) ? fs.readdirSync(keys) : []) {
+      const meta = file.endsWith('.json') ? readMeta(dir, file.slice(0, -'.json'.length)) : undefined;
+      if (meta?.role === 'join' && sameCopy(meta, target)) {
+        return folder;
+      }
+    }
+  }
+  return undefined;
+}
+
 function newKeyId(): string {
   return randomBytes(8).toString('hex');
 }
@@ -1371,6 +1927,7 @@ function askMessage(): Thenable<string | undefined> {
     title: 'Share Changes',
     prompt: 'What did you change? (optional, press Enter to skip)',
     placeHolder: 'Update',
+    ignoreFocusOut: true,
   });
 }
 

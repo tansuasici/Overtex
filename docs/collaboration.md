@@ -11,6 +11,8 @@ Overtex has no server and no account. Each co-author keeps a copy of the project
 
 The status bar shows how many versions there are to get (↓) and to send (↑), and a dot for edits not shared yet. Click it to share. A second item, an envelope with a number, shows invitations waiting for you.
 
+Both save your unsaved files first, so what you see in the editor is what is shared.
+
 **Routine:** Get Changes before you start writing; Share Changes when you have done some work.
 
 ### Your copy and theirs
@@ -51,7 +53,9 @@ They can join from VS Code; see [Joining a project you were invited to](#joining
 
 Projects go into `overtex.projectsFolder` (`~/Overtex` unless you change it), each in its own folder. If a folder with that name is already there, the new one gets `-2`, `-3` and so on. A window that already has a folder open stays as it is: the project opens in a new window.
 
-Overtex looks on its own a few seconds after VS Code starts and when its window comes back into focus, at most every 15 minutes, and only with a GitHub sign-in or GitLab token you already gave it. Running the command is what asks you to sign in to GitHub.
+Overtex looks on its own a few seconds after VS Code starts and when its window comes back into focus, at most every 15 minutes, and only with a GitHub sign-in or GitLab token you already gave it. Running the command is what asks you to sign in to GitHub. It says which sites it asked, so an empty list never hides that you were not signed in.
+
+**Accepted already**, in GitHub's email or on the web? Then the project is on no list. Run the command, choose **Open a Project…** and paste the project's web address, on GitHub or a GitLab server you use with Overtex.
 
 Codeberg, Gitea and Forgejo are not checked: use [invite codes](#invite-codes) there. Joining needs git 2.31 or newer.
 
@@ -60,8 +64,10 @@ Codeberg, Gitea and Forgejo are not checked: use [invite codes](#invite-codes) t
 Invite codes are for a co-author who keeps their own copy, on GitHub, GitLab or another host, without either of you needing access to the other's account.
 
 1. **You** run **Overtex: Create Invite Code**. It copies a code with your copy's address and a new key made for this invite. Nothing is sent anywhere. Send the code to your co-author.
-2. **Your co-author** runs **Overtex: Enter Invite Code** and pastes it. Overtex gives your key read-only access to their copy (a deploy key), adds your copy as one they get changes from, and copies an **answer code** for them to send back. If their project is not online yet, it first makes a private copy, on GitHub or GitLab, wherever they already keep their projects, and asks them to confirm. An empty project starts from yours.
-3. **You** run **Enter Invite Code** with the answer code.
+2. **Your co-author** runs **Overtex: Enter Invite Code** and pastes it. They need no project of their own: Overtex makes a folder for it in `overtex.projectsFolder` (`~/Overtex` unless they change it). With a project already open, it asks whether to use that one or a new folder. Choose the open project only if it started from the same copy as yours: two projects that started separately cannot be combined. It then makes a private online copy for them, on GitHub or GitLab, wherever they already keep their projects, and asks them to confirm; a project that is online already keeps its copy. Overtex gives your key read-only access to their copy (a deploy key), adds your copy as one they get changes from, copies an **answer code** for them to send back, and opens the folder.
+3. **You** run **Enter Invite Code** with the answer code, in the project you made the invite in.
+
+The invite does not let your co-author read your copy yet, so their new folder stays empty until you enter the answer. Meanwhile their status bar shows **Waiting for co-author**: click it to copy the answer code again or to check now. Overtex also checks on its own, and when it can read your copy, your files appear in the folder. A project that already has files is not changed: Overtex says that your changes can be fetched and offers **Get Changes**.
 
 From then on Share Changes and Get Changes work both ways, each of you sending only to your own copy.
 
@@ -75,7 +81,7 @@ A code is for one co-author: make a new one for each.
 
 ### Servers of your own
 
-A copy can live on a GitLab server of your own, a university's or a company's: choose **Other GitLab Server…** and give its web address (https; a sub-path such as `https://example.edu/gitlab` is fine).
+A copy can live on a GitLab server of your own, a university's or a company's: choose **Other Server…** and give its web address (https; a sub-path such as `https://example.edu/gitlab` is fine).
 
 Overtex asks that server for its ssh address and port, and puts the server's host key in your codes. The key is taken from your own `known_hosts` or, the first time, shown to you as a SHA256 fingerprint to confirm. Each server's token is kept on its own and sent only to the server it was entered for.
 

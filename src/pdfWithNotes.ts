@@ -7,6 +7,7 @@ import { annotatePdf } from './pdf/annotate';
 import { PdfError } from './pdf/objects';
 import { readOpenNotes } from './reviewPdf';
 import { notesFilePath } from './shared/notes';
+import { tellNoDocument } from './tell';
 
 export interface PdfWithNotesDeps {
   mainFile: () => string | null;
@@ -34,7 +35,7 @@ export function notesPdfPath(pdf: string): string {
 export async function exportPdfWithNotesCommand(deps: PdfWithNotesDeps): Promise<PdfWithNotesResult | undefined> {
   const main = deps.mainFile();
   if (!main) {
-    void vscode.window.showWarningMessage('Overtex: no LaTeX document found to export.');
+    tellNoDocument('export');
     return undefined;
   }
   const notes = readOpenNotes(main);

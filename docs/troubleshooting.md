@@ -59,15 +59,23 @@ LaTeX Workshop is building on save too. Overtex offers to turn one of them off; 
 ## Share Changes does not work
 
 - The folder needs git and an online copy. Share Changes offers to set both up.
+- **"VS Code did not find it"**: install [Git](https://git-scm.com/downloads), then quit VS Code completely and open it again.
 - Sign in with VS Code's Accounts menu when it asks.
+- If a GitLab, Codeberg or Gitea token is refused for a missing permission, choose **Enter a New Token** in the message.
+- **"started separately from yours"**: your project and your co-author's are two different projects to git, so they cannot be combined. Your own changes are still shared. To work on theirs, ask for a new invite code and choose **A new folder** when you enter it.
 - A conflict stops the share until you pick a version in the marked file; see [Conflicts](collaboration.md#conflicts).
 
 ## An invitation does not show up
 
-- Run **Overtex: Pending Invitations** once: it asks you to sign in to GitHub. The quiet check in the background never does.
+- Run **Overtex: Pending Invitations** once: it asks you to sign in to GitHub, and says so if GitHub was not checked. The quiet check in the background never does.
 - The invitation must be for the GitHub account VS Code is signed in to (the Accounts menu).
 - GitHub invitations run out after 7 days. Ask for a new one.
+- If you accepted it in GitHub's email or on the web, it is no longer an invitation: run the command, choose **Open a Project…** and paste the project's address.
 - GitLab lists only projects you were added to after Overtex first looked on that server.
+
+## The folder is empty after entering an invite code
+
+Your co-author has to enter your answer code first. Click **Waiting for co-author** in the status bar to copy the code again, send it to them, and ask them to run **Overtex: Enter Invite Code** in the project they invited you to. The files then appear in your folder; **Check Now** looks right away.
 
 ## Still stuck?
 

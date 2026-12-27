@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Enter Invite Code** no longer needs a project folder open. Overtex makes one in `overtex.projectsFolder`, connects it and opens it; with a project already open it asks which to use. A folder is not left behind if you cancel before your online copy is made, and entering the same invite again leads to the folder you have.
+- After you enter an invite, the status bar shows **Waiting for co-author** until your co-author enters your answer code. Click it to copy the answer code again or to check now. Overtex also checks on its own, and an empty project gets its files as soon as they can be read. **Get Changes** now says that your co-author still has to enter the answer code, instead of showing a git error.
+- **Share Changes** on a project with no online copy now makes a private one on GitHub, GitLab or another server you pick and sends the project there, as the guide says. Before, it opened Git's own box for a remote address.
+- **Share Changes** and **Get Changes** save your unsaved files first. Before, edits not saved yet were left out while Overtex said they were shared. With nothing to send, Share Changes now says so.
+- A co-author's project that started separately from yours no longer stops you from sharing your own work: Overtex says that the two cannot be combined, and asks before you connect an open project that has files. A co-author whose only branch has another name (`master` and `main`) is no longer skipped in silence.
+- An access token the server refuses for a missing permission can be replaced from the message; before, Overtex kept using it. A token is only kept once the server has accepted it.
+- Questions about setting up a folder no longer slip away with the other notifications, which left every sharing command saying "already syncing".
+- When the first upload of a new online copy fails, **Try Again** sends it to the same copy. The questions about build files, your name and your email now come before the copy is made.
+- **Pending Invitations** says which sites it asked and offers **Sign In to GitHub** instead of saying that nothing is waiting, reports a GitLab token that no longer works, and has **Open a Project…** for a project you accepted in an email or on the web. A project you opened no longer comes back to the list now and then.
+- Without Git, Overtex says so before it accepts an invitation, with a link to download it.
+- **Clean Auxiliary Files** finds TeX the way a build does, and says when it could not remove the files. It used to report success either way.
+- **Jump to PDF** works when the PDF has the focus, and says why when it cannot jump. Commands that need a document tell you to save a new one first, or offer **New Document**.
+- Save Snapshot reports a snapshot it could not write, and adding a citation no longer asks for a `\bibliography` line that is there already.
+
 ## 0.11.0 (2026-11-27)
 
 - **Pending Invitations**: projects you were invited to show up in an envelope in the status bar and in **Overtex: Pending Invitations**. A GitHub invitation can be joined (Overtex accepts it, gets the project into `overtex.projectsFolder`, `~/Overtex` by default, and opens it), declined or left for later; a GitLab project you were added to since Overtex first looked can be opened. Overtex looks a few seconds after VS Code starts and when its window comes back into focus, at most every 15 minutes, using only a sign-in or token you already gave it. Joining needs git 2.31 or newer.

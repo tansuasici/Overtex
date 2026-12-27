@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   IGNORE_HEADER,
   commitMessage,
+  coauthorRef,
   describeGitError,
   isBuildOutput,
+  unrelatedHistories,
   missingIgnoreLines,
   needsIdentity,
   pushRemote,
@@ -137,5 +139,24 @@ describe('describeGitError', () => {
     expect(needsIdentity({ gitErrorCode: 'NoUserEmailConfigured' })).toBe(true);
     expect(needsIdentity({ stderr: '*** Please tell me who you are.' })).toBe(true);
     expect(needsIdentity(new Error('x'))).toBe(false);
+  });
+});
+
+describe('coauthorRef', () => {
+  it('takes the branch of the same name, else the only one there is', () => {
+    expect(coauthorRef(['co/main', 'co/draft', 'origin/main'], 'co', 'main')).toEqual({ ref: 'co/main' });
+    expect(coauthorRef(['co/HEAD', 'co/master', 'origin/main'], 'co', 'main')).toEqual({ ref: 'co/master' });
+  });
+  it('does not guess between several, and says nothing about an empty copy', () => {
+    expect(coauthorRef(['co/a', 'co/b'], 'co', 'main')).toEqual({ others: ['a', 'b'] });
+    expect(coauthorRef(['origin/main', 'co2/main'], 'co', 'main')).toBeUndefined();
+  });
+});
+
+describe('unrelatedHistories', () => {
+  it('knows git refusing two projects that started apart', () => {
+    expect(unrelatedHistories(Object.assign(new Error('x'), { stderr: 'fatal: refusing to merge unrelated histories' }))).toBe(true);
+    expect(unrelatedHistories(new Error('fatal: something else'))).toBe(false);
+    expect(unrelatedHistories(undefined)).toBe(false);
   });
 });

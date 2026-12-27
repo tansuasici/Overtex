@@ -5,16 +5,16 @@
 // folder (overtex.projectsFolder) and opens it.
 import * as vscode from 'vscode';
 import { execFile } from 'child_process';
-import * as fs from 'fs';
-import * as os from 'os';
-import * as path from 'path';
 import type { GitExtension } from './types/git';
 import { GitHubClient, GitHubError, type Invitation } from './shared/github';
 import { GitLabClient } from './shared/gitlab';
 import { ForgeError } from './shared/forge';
 import { validRepoPath } from './inviteCode';
-import { cloneFolderName, projectsFolder, shouldCheck } from './joinProject';
-import { gitlabServers, tokenKey } from './gitSync';
+import { nothingWaiting, projectAddress, shouldCheck } from './joinProject';
+import { newProjectFolder, openProjectFolder, projectsBase } from './projectFolder';
+import { askToken, gitlabServers, tokenKey } from './gitSync';
+import { SteadyState } from './steadyState';
+import { tellNoGit } from './tell';
 
 /** globalState keys. Nothing here is a secret: names of projects and when Overtex last looked. */
 const LAST_CHECK = 'overtex.inbox.lastCheck';
@@ -22,6 +22,8 @@ const ITEMS = 'overtex.inbox.items';
 const NOTIFIED = 'overtex.inbox.notified';
 const GITLAB = 'overtex.inbox.gitlab';
 const TO_CLONE = 'overtex.inbox.toClone';
+
+const OPEN_PROJECT = 'Open a Project…';
 
 const STARTUP_EVERY = 10 * 60_000;
 const FOCUS_EVERY = 15 * 60_000;
@@ -56,6 +58,14 @@ export interface InboxArgs {
   label?: string;
   choice?: string;
   folder?: string;
+  /** The address typed for Open a Project…. */
+  address?: string;
+}
+
+/** The sites a look got an answer from. */
+interface Checked {
+  github: boolean;
+  gitlab: string[];
 }
 
 interface GitLabState {
@@ -77,9 +87,13 @@ export function registerInbox(context: vscode.ExtensionContext): void {
 class Inbox implements vscode.Disposable {
   private readonly item = vscode.window.createStatusBarItem('overtex.invitations', vscode.StatusBarAlignment.Left, 48);
   private readonly disposables: vscode.Disposable[] = [this.item];
-  private quiet: Promise<InboxItem[]> | undefined;
+  private quiet: Promise<{ items: InboxItem[]; checked: Checked }> | undefined;
+
+  private readonly state: SteadyState;
 
   constructor(private readonly context: vscode.ExtensionContext) {
+    this.state = new SteadyState(context.globalState);
+    this.disposables.push(this.state);
     this.item.name = 'Overtex Invitations';
     this.item.command = 'overtex.pendingInvitations';
   }
@@ -100,9 +114,13 @@ class Inbox implements vscode.Disposable {
 
   /** Overtex: Pending Invitations. Asks you to sign in to GitHub if you have not. */
   async open(args?: InboxArgs): Promise<string | undefined> {
+    if (args?.address !== undefined) {
+      return this.openByAddress(args);
+    }
     let items: InboxItem[];
+    let checked: Checked;
     try {
-      items = await this.check(true);
+      ({ items, checked } = await this.check(true));
     } catch (err) {
       void vscode.window.showErrorMessage(`Overtex: ${message(err)}`);
       return undefined;
@@ -113,37 +131,97 @@ class Inbox implements vscode.Disposable {
       const item = items.find((i) => i.label === args.label);
       return item && this.offer(item, args);
     }
+    const signIn = 'Sign In to GitHub';
     if (!items.length) {
-      void vscode.window.showInformationMessage(
-        'Overtex: no invitations are waiting. When someone invites you to their project, it shows up here and in the status bar.'
-      );
+      const text = `Overtex: ${nothingWaiting(checked.github, checked.gitlab)}`;
+      const c = await (checked.github
+        ? vscode.window.showInformationMessage(text, OPEN_PROJECT)
+        : vscode.window.showWarningMessage(text, signIn, OPEN_PROJECT));
+      if (c === signIn) {
+        return (await githubClient(true)) ? this.open() : undefined;
+      }
+      return c === OPEN_PROJECT ? this.openByAddress() : undefined;
+    }
+    if (!checked.github) {
+      void vscode.window
+        .showWarningMessage('Overtex: GitHub was not checked for invitations, because you are not signed in to it.', signIn)
+        .then(async (c) => c && (await githubClient(true)) && this.open());
+    }
+    const chosen = await vscode.window.showQuickPick(
+      [
+        ...items.map((i) => ({ label: i.label, description: describe(i), item: i as InboxItem | undefined })),
+        { label: OPEN_PROJECT, description: 'one you were given access to already', item: undefined },
+      ],
+      { title: 'Overtex: invitations waiting for you', placeHolder: 'Pick a project to join, decline or open' }
+    );
+    if (!chosen) {
       return undefined;
     }
-    const chosen =
-      items.length === 1
-        ? items[0]
-        : (
-            await vscode.window.showQuickPick(
-              items.map((i) => ({ label: i.label, description: describe(i), item: i })),
-              { title: 'Overtex: invitations waiting for you', placeHolder: 'Pick a project to join, decline or open' }
-            )
-          )?.item;
-    return chosen && this.offer(chosen);
+    return chosen.item ? this.offer(chosen.item) : this.openByAddress();
+  }
+
+  /**
+   * Gets a project you can already see, by its address: one you accepted from GitHub's email, say, which
+   * is on no list Overtex can ask for.
+   */
+  private async openByAddress(args?: InboxArgs): Promise<string | undefined> {
+    const servers = gitlabServers(this.context);
+    const typed =
+      args?.address ??
+      (await vscode.window.showInputBox({
+        title: 'Open a project you were given access to',
+        prompt: "Paste the project's web address. Overtex gets the project into your projects folder and opens it.",
+        placeHolder: 'https://github.com/owner/paper',
+        ignoreFocusOut: true,
+        validateInput: (v) =>
+          !v.trim() || projectAddress(v, servers) ? undefined : `Use the address of a project on GitHub or ${servers.map(siteOf).join(', ')}. For another server, run Git: Clone.`,
+      }));
+    const at = typed ? projectAddress(typed, servers) : undefined;
+    if (!at) {
+      return undefined;
+    }
+    try {
+      if (!(await haveGit())) {
+        tellNoGit();
+        return undefined;
+      }
+      const name = at.label.split('/').pop()!;
+      if (!at.web) {
+        if (!(await githubClient(true)) && !process.env.OVERTEX_E2E) {
+          return undefined;
+        }
+        const item: InboxItem = { key: `joined:GitHub:${at.label}`, kind: 'joined', label: at.label, site: 'GitHub', cloneUrl: `https://github.com/${at.label}.git`, name };
+        return await this.cloneAndOpen(item, args?.folder);
+      }
+      const item = fromGitLab(at.web, at.label);
+      if (!item) {
+        return undefined;
+      }
+      const kept = process.env.OVERTEX_E2E ? 'e2e' : await this.context.secrets.get(tokenKey(at.web));
+      const fresh = kept ? undefined : await askToken('gitlab', at.web, `To get ${at.label}`);
+      if (!kept && !fresh) {
+        return undefined;
+      }
+      return await this.cloneAndOpen(item, args?.folder, fresh);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Overtex: ${message(err)}`);
+      return undefined;
+    }
   }
 
   /** A background look, at most every `every` ms across all windows. Errors stay quiet. */
   private async quietly(every: number): Promise<void> {
-    if (!shouldCheck(Date.now(), this.context.globalState.get<number>(LAST_CHECK), every)) {
+    if (!shouldCheck(Date.now(), this.state.get<number>(LAST_CHECK), every)) {
       this.show(this.cached());
       return;
     }
     let items: InboxItem[];
     try {
-      items = await this.check(false);
+      ({ items } = await this.check(false));
     } catch {
       return;
     }
-    const notified = new Set(this.context.globalState.get<string[]>(NOTIFIED) ?? []);
+    const notified = new Set(this.state.get<string[]>(NOTIFIED) ?? []);
     const fresh = items.filter((i) => !notified.has(i.key) && !i.expired);
     if (!fresh.length) {
       return;
@@ -157,10 +235,10 @@ class Inbox implements vscode.Disposable {
   }
 
   private async markNotified(items: InboxItem[]): Promise<void> {
-    const notified = this.context.globalState.get<string[]>(NOTIFIED) ?? [];
+    const notified = this.state.get<string[]>(NOTIFIED) ?? [];
     const add = items.map((i) => i.key).filter((k) => !notified.includes(k));
     if (add.length) {
-      await this.context.globalState.update(NOTIFIED, [...notified, ...add].slice(-200));
+      await this.state.update(NOTIFIED, [...notified, ...add].slice(-200));
     }
   }
 
@@ -168,7 +246,7 @@ class Inbox implements vscode.Disposable {
    * Looks for invitations now. `interactive`: you asked, so GitHub may ask you to sign in and
    * problems are shown. Background looks share one request; yours waits for it, then looks itself.
    */
-  private async check(interactive: boolean): Promise<InboxItem[]> {
+  private async check(interactive: boolean): Promise<{ items: InboxItem[]; checked: Checked }> {
     if (!interactive) {
       this.quiet ??= this.doCheck(false).finally(() => (this.quiet = undefined));
       return this.quiet;
@@ -177,31 +255,34 @@ class Inbox implements vscode.Disposable {
     return this.doCheck(true);
   }
 
-  private async doCheck(interactive: boolean): Promise<InboxItem[]> {
-    await this.context.globalState.update(LAST_CHECK, Date.now());
+  private async doCheck(interactive: boolean): Promise<{ items: InboxItem[]; checked: Checked }> {
+    const checked: Checked = { github: false, gitlab: [] };
+    await this.state.update(LAST_CHECK, Date.now());
     const hasGitLab = await this.hasGitLabToken();
     // Each site on its own: GitHub being offline does not hide GitLab projects, or the other way round.
     let github: InboxItem[] = [];
     let problem: unknown;
     try {
       // Someone who only uses GitLab is not asked to sign in to GitHub every time.
-      const gh = await githubClient(interactive && !hasGitLab);
+      const gh = await githubClient(interactive && !hasGitLab, false);
       github = gh ? (await gh.invitations()).map(fromInvitation) : [];
+      checked.github = !!gh;
     } catch (err) {
       problem = err;
     }
-    const gitlab = await this.gitlabItems(interactive);
-    const joined = this.context.globalState.get<InboxItem[]>(TO_CLONE) ?? [];
+    const gitlab = await this.gitlabItems(interactive, checked);
+    const joined = this.state.get<InboxItem[]>(TO_CLONE) ?? [];
     const items = [...joined, ...github.filter((g) => !joined.some((j) => j.label === g.label && j.site === g.site)), ...gitlab];
-    await this.context.globalState.update(ITEMS, items);
+    await this.state.update(ITEMS, items);
     this.show(items);
     if (problem && !items.length) {
       throw problem;
     }
     if (problem && interactive) {
+      checked.github = true; // Tried, and the reason it failed is shown here.
       void vscode.window.showWarningMessage(`Overtex: could not look for GitHub invitations: ${message(problem)}`);
     }
-    return items;
+    return { items, checked };
   }
 
   private async hasGitLabToken(): Promise<boolean> {
@@ -217,8 +298,8 @@ class Inbox implements vscode.Disposable {
   }
 
   /** New GitLab projects on each server you gave Overtex a token for. A server that fails is skipped. */
-  private async gitlabItems(interactive: boolean): Promise<InboxItem[]> {
-    const states = { ...(this.context.globalState.get<Record<string, GitLabState>>(GITLAB) ?? {}) };
+  private async gitlabItems(interactive: boolean, checked: Checked): Promise<InboxItem[]> {
+    const states = { ...(this.state.get<Record<string, GitLabState>>(GITLAB) ?? {}) };
     const out: InboxItem[] = [];
     const fake = process.env.OVERTEX_E2E && process.env.OVERTEX_E2E_GITLAB_API;
     if (process.env.OVERTEX_E2E && !fake) {
@@ -235,6 +316,7 @@ class Inbox implements vscode.Disposable {
       if (!state) {
         // The first look only notes the time: projects you were in already are not news.
         states[web] = { since: now, pending: [] };
+        checked.gitlab.push(siteOf(web));
         continue;
       }
       try {
@@ -257,15 +339,30 @@ class Inbox implements vscode.Disposable {
           since = Date.parse(e.at) > Date.parse(since) ? new Date(Date.parse(e.at)).toISOString() : since;
         }
         state.since = since;
+        checked.gitlab.push(siteOf(web));
       } catch (err) {
-        if (interactive && !(err instanceof ForgeError && err.status === 401)) {
-          void vscode.window.showWarningMessage(`Overtex: could not look for new projects on ${siteOf(web)}: ${message(err)}`);
+        if (interactive) {
+          this.lookFailed(web, err);
         }
       }
       out.push(...state.pending);
     }
-    await this.context.globalState.update(GITLAB, states);
+    await this.state.update(GITLAB, states);
     return out;
+  }
+
+  /** Says why a GitLab server could not be asked; a token it does not take can be replaced here. */
+  private lookFailed(web: string, err: unknown): void {
+    const rejected = err instanceof ForgeError && err.status === 401;
+    void vscode.window
+      .showWarningMessage(`Overtex: could not look for new projects on ${siteOf(web)}: ${message(err)}`, ...(rejected ? ['Enter a New Token'] : []))
+      .then(async (c) => {
+        const token = c && (await askToken('gitlab', web, 'To look for projects you were added to'));
+        if (token) {
+          await this.context.secrets.store(tokenKey(web), token);
+          await this.open();
+        }
+      });
   }
 
   /**
@@ -308,6 +405,11 @@ class Inbox implements vscode.Disposable {
   }
 
   private async join(item: InboxItem, folder?: string): Promise<string | undefined> {
+    if (!(await haveGit())) {
+      // Before accepting: without Git the project could not be brought here.
+      tellNoGit();
+      return undefined;
+    }
     const gh = await githubClient(true);
     if (!gh || item.inviteId === undefined) {
       return undefined;
@@ -315,11 +417,11 @@ class Inbox implements vscode.Disposable {
     await gh.acceptInvitation(item.inviteId);
     // Accepted: GitHub forgets the invitation, so Overtex remembers the project until it is cloned.
     const joined: InboxItem = { ...item, kind: 'joined', key: `joined:${item.site}:${item.label}`, inviteId: undefined };
-    const list = (this.context.globalState.get<InboxItem[]>(TO_CLONE) ?? []).filter((j) => j.key !== joined.key);
-    await this.context.globalState.update(TO_CLONE, [...list, joined]);
+    const list = (this.state.get<InboxItem[]>(TO_CLONE) ?? []).filter((j) => j.key !== joined.key);
+    await this.state.update(TO_CLONE, [...list, joined]);
     await this.drop(item);
     // Still listed if the clone fails, so Open can try again.
-    await this.context.globalState.update(ITEMS, [joined, ...this.cached().filter((i) => i.key !== joined.key)]);
+    await this.state.update(ITEMS, [joined, ...this.cached().filter((i) => i.key !== joined.key)]);
     return this.cloneAndOpen(joined, folder);
   }
 
@@ -345,36 +447,26 @@ class Inbox implements vscode.Disposable {
   }
 
   /** Clones the project into your projects folder and opens it. */
-  private async cloneAndOpen(item: InboxItem, folder?: string): Promise<string> {
-    const base = projectsFolder(folder ?? vscode.workspace.getConfiguration('overtex').get<string>('projectsFolder'), os.homedir());
-    fs.mkdirSync(base, { recursive: true });
-    const name = cloneFolderName(item.name, (f) => fs.existsSync(path.join(base, f)));
-    const target = name && path.join(base, name);
-    const rel = target && path.relative(base, target);
-    if (!target || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      throw new Error(`Overtex cannot make a folder for "${item.name}" in ${base}.`);
+  private async cloneAndOpen(item: InboxItem, folder?: string, token?: string): Promise<string | undefined> {
+    if (!(await haveGit())) {
+      tellNoGit();
+      return undefined;
     }
-    const header = await this.authHeader(item);
+    const target = newProjectFolder(item.name, projectsBase(folder));
+    const header = await this.authHeader(item, token);
     const url = process.env.OVERTEX_E2E && process.env.OVERTEX_E2E_CLONE_BASE ? `${process.env.OVERTEX_E2E_CLONE_BASE}/${item.label}.git` : item.cloneUrl;
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `Overtex: getting ${item.label}` },
       () => clone(url, target, header)
     );
+    if (token && item.web) {
+      // Typed for this project, and the server took it.
+      await this.context.secrets.store(tokenKey(item.web), token);
+    }
     if (item.kind !== 'github') {
       await this.forget(item);
     }
-    if (process.env.OVERTEX_E2E) {
-      return target;
-    }
-    // In a remote window (SSH, WSL, a container) Overtex runs, and cloned, on the remote machine.
-    const remote = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'vscode-remote')?.uri.authority;
-    if (vscode.env.remoteName && !remote) {
-      void vscode.window.showInformationMessage(`Overtex: ${item.label} is in ${target} on ${vscode.env.remoteName}. Open that folder to work on it.`);
-      return target;
-    }
-    const uri = remote ? vscode.Uri.from({ scheme: 'vscode-remote', authority: remote, path: vscode.Uri.file(target).path }) : vscode.Uri.file(target);
-    // Opening the folder in this window restarts the extension host: nothing may come after it.
-    await vscode.commands.executeCommand('vscode.openFolder', uri, { forceNewWindow: !!vscode.workspace.workspaceFolders?.length });
+    await openProjectFolder(target, item.label);
     return target;
   }
 
@@ -382,7 +474,7 @@ class Inbox implements vscode.Disposable {
    * The Authorization header git sends for this one clone, to the project's own server only. It goes
    * to git in its environment (not its arguments or a file), so it is not kept in the clone's config.
    */
-  private async authHeader(item: InboxItem): Promise<{ origin: string; value: string } | undefined> {
+  private async authHeader(item: InboxItem, typed?: string): Promise<{ origin: string; value: string } | undefined> {
     if (process.env.OVERTEX_E2E) {
       return undefined;
     }
@@ -393,25 +485,25 @@ class Inbox implements vscode.Disposable {
       );
       return session && { origin: 'https://github.com/', value: basic(`x-access-token:${session.accessToken}`) };
     }
-    const token = item.web && (await this.context.secrets.get(tokenKey(item.web)));
+    const token = typed ?? (item.web && (await this.context.secrets.get(tokenKey(item.web))));
     return token ? { origin: `${item.web}/`, value: basic(`oauth2:${token}`) } : undefined;
   }
 
   private async forget(item: InboxItem): Promise<void> {
     await this.drop(item);
-    const joined = (this.context.globalState.get<InboxItem[]>(TO_CLONE) ?? []).filter((j) => j.key !== item.key);
-    await this.context.globalState.update(TO_CLONE, joined);
-    const states = { ...(this.context.globalState.get<Record<string, GitLabState>>(GITLAB) ?? {}) };
+    const joined = (this.state.get<InboxItem[]>(TO_CLONE) ?? []).filter((j) => j.key !== item.key);
+    await this.state.update(TO_CLONE, joined);
+    const states = { ...(this.state.get<Record<string, GitLabState>>(GITLAB) ?? {}) };
     for (const s of Object.values(states)) {
       s.pending = s.pending.filter((p) => p.key !== item.key);
     }
-    await this.context.globalState.update(GITLAB, states);
+    await this.state.update(GITLAB, states);
     this.show(this.cached());
   }
 
   /** Takes an item off the list shown in the status bar. */
   private async drop(item: InboxItem): Promise<void> {
-    await this.context.globalState.update(
+    await this.state.update(
       ITEMS,
       this.cached().filter((i) => i.key !== item.key)
     );
@@ -419,7 +511,7 @@ class Inbox implements vscode.Disposable {
   }
 
   private cached(): InboxItem[] {
-    const items = this.context.globalState.get<unknown>(ITEMS);
+    const items = this.state.get<unknown>(ITEMS);
     return Array.isArray(items) ? (items as InboxItem[]) : [];
   }
 
@@ -441,9 +533,9 @@ class Inbox implements vscode.Disposable {
 
 /**
  * GitHub through VS Code's own account. In the background only a sign-in you already gave Overtex is
- * used; `ask` lets VS Code ask you to sign in.
+ * used; `ask` lets VS Code ask you to sign in, and `tell` says so if you did not.
  */
-async function githubClient(ask: boolean): Promise<GitHubClient | undefined> {
+async function githubClient(ask: boolean, tell = ask): Promise<GitHubClient | undefined> {
   const fake = process.env.OVERTEX_E2E && process.env.OVERTEX_E2E_GITHUB_API;
   if (fake) {
     return new GitHubClient('e2e', fetch, fake);
@@ -455,8 +547,8 @@ async function githubClient(ask: boolean): Promise<GitHubClient | undefined> {
     (s) => s,
     () => undefined
   );
-  if (!session && ask) {
-    void vscode.window.showWarningMessage('Overtex: seeing your GitHub invitations needs you to sign in to GitHub.');
+  if (!session && tell) {
+    void vscode.window.showWarningMessage('Overtex: this needs you to sign in to GitHub.');
   }
   return session && new GitHubClient(session.accessToken, fetch);
 }
@@ -505,6 +597,11 @@ function gitAtLeast(git: string, major: number, minor: number): Promise<boolean>
       resolve(!err && !!m && (Number(m[1]) > major || (Number(m[1]) === major && Number(m[2]) >= minor)));
     })
   );
+}
+
+/** Whether there is a Git to run at all. */
+async function haveGit(): Promise<boolean> {
+  return gitAtLeast(await gitPath(), 1, 0);
 }
 
 async function gitPath(): Promise<string> {

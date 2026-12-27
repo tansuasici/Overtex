@@ -96,7 +96,10 @@ try {
   process.exitCode = 1;
 }
 
-if (hasTexlab()) {
+if (process.env.OVERTEX_E2E_ONLY) {
+  // Working on some steps of the main suite (see suite.ts).
+  console.log('TexLab: skipped, OVERTEX_E2E_ONLY is set');
+} else if (hasTexlab()) {
   console.log('TexLab:');
   try {
     await runTests({

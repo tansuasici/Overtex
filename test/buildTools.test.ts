@@ -255,6 +255,13 @@ describe.skipIf(process.platform === 'win32')('Builder with a failing tool', () 
     expect(fs.existsSync(main)).toBe(true);
   });
 
+  it('says why latexmk could not clean', async () => {
+    expect(await new Builder(() => ({ ...base, latexmk: path.join(dir, 'nope') })).clean(main)).toContain('was not found');
+    const latexmk = stub('echo "Latexmk: cannot do that" >&2; exit 12');
+    expect(await new Builder(() => ({ ...base, latexmk })).clean(main)).toBe('Latexmk: cannot do that');
+    expect(await new Builder(() => ({ ...base, latexmk: stub('exit 0') })).clean(main)).toBeUndefined();
+  });
+
   it('gives Compare Versions a build failure when the tool is missing', async () => {
     const latexdiff = stub('echo "\\\\begin{document}\\\\DIFaddbegin x\\\\end{document}"');
     const other = path.join(dir, 'old.tex');

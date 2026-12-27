@@ -47,6 +47,7 @@ import { registerInbox } from './inbox';
 import { LatexWorkspace } from './latexWorkspace';
 import { registerTodos } from './todos';
 import { OutlineSync } from './outlineSync';
+import { tellNoDocument } from './tell';
 
 const TEX_LANGUAGES = new Set(['latex', 'tex']);
 
@@ -158,6 +159,7 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
     },
     requireTrust,
     log,
+    saveDocuments,
     showStatus: () => latex.active,
     onDidChangeShowStatus: latex.onDidBecomeLatex,
   });
@@ -208,13 +210,16 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
 
   /** Unsaved edits in other files would otherwise be missing from the PDF. */
   async function saveSources(): Promise<void> {
+    await saveDocuments((d) => /\.(tex|bib|sty|cls)$/i.test(d.fileName));
+  }
+
+  /** Saves unsaved files without starting a build for each; gives those that could not be saved. */
+  async function saveDocuments(which: (d: vscode.TextDocument) => boolean): Promise<vscode.TextDocument[]> {
     savingForBuild = true;
     try {
-      await Promise.all(
-        vscode.workspace.textDocuments
-          .filter((d) => d.isDirty && d.uri.scheme === 'file' && /\.(tex|bib|sty|cls)$/i.test(d.fileName))
-          .map((d) => d.save())
-      );
+      const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file' && which(d));
+      const saved = await Promise.all(dirty.map((d) => d.save()));
+      return dirty.filter((_, i) => !saved[i]);
     } finally {
       savingForBuild = false;
     }
@@ -226,7 +231,7 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
     }
     const main = target ?? mainFile();
     if (!main) {
-      void vscode.window.showWarningMessage('Overtex: no LaTeX document found to build.');
+      tellNoDocument('build');
       return undefined;
     }
 
@@ -272,7 +277,7 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
   async function viewPdf(): Promise<void> {
     const main = mainFile();
     if (!main) {
-      void vscode.window.showWarningMessage('Overtex: no LaTeX document found.');
+      tellNoDocument('show');
       return;
     }
     const pdf = pdfFor(main);
@@ -284,9 +289,15 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
   }
 
   async function forwardSearch(): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
+    // Run from the PDF or Getting Started, no text editor is active: use the LaTeX file next to it.
+    const editor = vscode.window.activeTextEditor ?? vscode.window.visibleTextEditors.find((e) => TEX_LANGUAGES.has(e.document.languageId));
     const main = mainFile();
-    if (!editor || !main) {
+    if (!main) {
+      tellNoDocument('show');
+      return;
+    }
+    if (!editor) {
+      void vscode.window.showInformationMessage('Overtex: click a line in your .tex file first, then run Jump to PDF again.');
       return;
     }
     const pdf = pdfFor(main);
@@ -304,6 +315,9 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
         pdfPanel.reveal(target);
       } else {
         log(`SyncTeX: no PDF location for ${path.basename(editor.document.fileName)}:${pos.line + 1}\n`);
+        void vscode.window.showInformationMessage(
+          `Overtex: line ${pos.line + 1} of ${path.basename(editor.document.fileName)} has no place in the PDF. Pick a line with text, or build again if you changed the file.`
+        );
       }
     } catch (err) {
       reportSynctexError(err);
@@ -416,11 +430,26 @@ export function activate(context: vscode.ExtensionContext): OvertexApi {
     }),
     vscode.commands.registerCommand('overtex.clean', async () => {
       const main = mainFile();
-      if (main && requireTrust('Cleaning')) {
-        await builder.clean(main);
-        diagnostics.clear();
-        void vscode.window.setStatusBarMessage('Overtex: auxiliary files removed', 3000);
+      if (!main) {
+        tellNoDocument('clean up after');
+        return;
       }
+      if (!requireTrust('Cleaning')) {
+        return;
+      }
+      const problem = await builder.clean(main);
+      if (problem) {
+        log(`Clean failed: ${problem}\n`);
+        const choice = await vscode.window.showErrorMessage(`Overtex: could not remove the auxiliary files: ${problem}`, 'Check Setup', 'Show Log');
+        if (choice === 'Check Setup') {
+          void vscode.commands.executeCommand('overtex.checkSetup');
+        } else if (choice === 'Show Log') {
+          output.show(true);
+        }
+        return;
+      }
+      diagnostics.clear();
+      void vscode.window.setStatusBarMessage('Overtex: auxiliary files removed', 3000);
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       const isSource = TEX_LANGUAGES.has(doc.languageId) || doc.languageId === 'bibtex';

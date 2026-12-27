@@ -270,25 +270,39 @@ export class Builder {
     }
   }
 
-  async clean(mainFile: string): Promise<void> {
+  /** Removes what a build leaves behind. Gives the reason if it could not. */
+  async clean(mainFile: string): Promise<string | undefined> {
     const s = this.settings();
     if (s.tool === 'tectonic') {
       // Tectonic has no clean mode, and only what --keep-logs, --keep-intermediates and --synctex
       // ask for stays behind.
       const { dir, aux } = outputPaths(mainFile, s.outDir);
       for (const file of tectonicLeftovers(dir, path.basename(mainFile, path.extname(mainFile)), aux)) {
-        fs.rmSync(file, { force: true });
+        try {
+          fs.rmSync(file, { force: true });
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
       }
-      return;
+      return undefined;
     }
     const cwd = path.dirname(mainFile);
     const args = ['-c', ...(s.outDir ? [`-outdir=${s.outDir}`] : []), path.basename(mainFile)];
-    if (s.tool === 'docker' && dockerOutDirProblem(mainFile, s)) {
-      return;
+    const problem = s.tool === 'docker' ? dockerOutDirProblem(mainFile, s) : undefined;
+    if (problem) {
+      return problem;
     }
-    const command = s.tool === 'docker' ? dockerCommand(cwd, dockerRoot(cwd, s), args, s) : { command: s.latexmk, args };
-    await new Promise<void>((resolve) => {
-      cp.execFile(command.command, command.args, { cwd }, () => resolve());
+    // The same environment as a build: TeX may be installed but not on VS Code's PATH.
+    const command = s.tool === 'docker' ? dockerCommand(cwd, dockerRoot(cwd, s), args, s) : { command: s.latexmk, args, env: texEnv() };
+    return new Promise((resolve) => {
+      cp.execFile(command.command, command.args, { cwd, env: command.env }, (err, stdout, stderr) => {
+        if (!err) {
+          resolve(undefined);
+          return;
+        }
+        this.onOutput(`${stdout}${stderr}`);
+        resolve(err.code === 'ENOENT' ? `${command.command} was not found.` : stderr.trim().split(/\r?\n/)[0] || err.message);
+      });
     });
   }
 

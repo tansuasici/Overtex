@@ -9,6 +9,7 @@ import { BuildResult } from './latex/builder';
 import { CompareError, Version } from './latex/latexdiff';
 import { PlacedNote, ReviewResult, exportReview } from './latex/review';
 import { Note, inReadingOrder, isDone, notesFilePath, parseNotes } from './shared/notes';
+import { tellNoDocument } from './tell';
 
 export interface ReviewDeps {
   mainFile: () => string | null;
@@ -103,7 +104,7 @@ async function placeNotes(deps: ReviewDeps, main: string, notes: Note[]): Promis
 export async function exportReviewPdfCommand(deps: ReviewDeps, args?: ReviewArgs): Promise<ReviewResult | undefined> {
   const main = deps.mainFile();
   if (!main) {
-    void vscode.window.showWarningMessage('Overtex: no LaTeX document found to export.');
+    tellNoDocument('export');
     return undefined;
   }
   let notes = readOpenNotes(main);
