@@ -616,7 +616,7 @@ export async function run(): Promise<void> {
       assert.strictEqual(e2e!.trackedHunks(part).length, 0);
       await vscode.window.showTextDocument(doc);
       await vscode.commands.executeCommand('undo');
-      assert.ok(doc.getText().includes('A tracked sentence.'), 'undo brings it back');
+      assert.ok(doc.getText().includes('A tracked sentence.'), `undo brings it back (window focused: ${vscode.window.state.focused})`);
       assert.strictEqual(e2e!.trackedHunks(part).length, 1);
 
       // A new file can be rejected (deleted); a deleted one can be rejected (restored).
@@ -1637,10 +1637,14 @@ export async function run(): Promise<void> {
       // invite was made in. Bo's key reads Ada's copy, and Ada gets Bo's changes.
       const elsewhere = path.join(box, 'elsewhere');
       git(box, 'init', elsewhere);
+      const adaOpen = async () => ((await vscode.commands.executeCommand('git.api.getRepositories')) as string[]).some((u) => vscode.Uri.parse(u).fsPath === ada);
+      await vscode.commands.executeCommand('git.close', vscode.Uri.file(ada));
+      assert.ok(!(await adaOpen()), "Ada's project is closed in Git first");
       const remote = await vscode.commands.executeCommand('overtex.enterInviteCode', { uri: vscode.Uri.file(elsewhere), code: answer, yes: true });
       assert.strictEqual(remote, 'coauthor-bo');
       assert.strictEqual(git(elsewhere, 'remote'), '', 'the open project is left alone');
       assert.strictEqual(await awaited(), 0, 'nothing awaited any more');
+      assert.ok(!(await adaOpen()), 'and is closed again');
       assert.deepStrictEqual(calls.map((c) => `${c.method} ${c.url}`), ['POST /repos/ada/paper/keys']);
       assert.deepStrictEqual(JSON.parse(calls[0].body), { title: 'Overtex co-author: gitlab.com/bo/paper', key: answerData.key, read_only: true });
       assert.strictEqual(calls[0].auth, 'Bearer e2e');

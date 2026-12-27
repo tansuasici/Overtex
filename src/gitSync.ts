@@ -637,8 +637,11 @@ class GitSync implements vscode.Disposable {
   // ---- Invites you made, waiting for their answer ----
 
   /** Invites not answered yet whose project is still where it was. */
-  private sent(): SentInvite[] {
+  private sent(wanted: (i: SentInvite) => boolean): SentInvite[] {
     return readSent(this.state.get(SENT)).filter((i) => {
+      if (!wanted(i)) {
+        return false;
+      }
       const meta = readMeta(i.dir, i.id);
       return meta?.role === 'invite' && !meta.host;
     });
@@ -647,8 +650,8 @@ class GitSync implements vscode.Disposable {
   /** Those of the projects open in this window, for 30 days. */
   private sentHere(): SentInvite[] {
     const api = this.api;
-    const list = api ? this.sent().filter((i) => Date.now() - i.since < WAIT_FOR) : [];
-    return list.filter((i) => api!.repositories.some((r) => r.rootUri.fsPath === i.root && this.inWindow(api!, r)));
+    const open = new Set(api?.repositories.filter((r) => this.inWindow(api, r)).map((r) => r.rootUri.fsPath));
+    return this.sent((i) => open.has(i.root) && Date.now() - i.since < WAIT_FOR);
   }
 
   private async setSent(list: SentInvite[]): Promise<void> {
@@ -670,7 +673,7 @@ class GitSync implements vscode.Disposable {
   /** The status item for sent invites. With `uri` (tests), only gives how many that project waits for. */
   async openSent(args: SyncArgs): Promise<number | undefined> {
     if (args.uri) {
-      return this.sent().filter((i) => i.root === args.uri!.fsPath).length;
+      return this.sent((i) => i.root === args.uri!.fsPath).length;
     }
     const list = this.sentHere();
     const when = (i: SentInvite) => new Date(i.since).toLocaleString();
@@ -799,9 +802,12 @@ class GitSync implements vscode.Disposable {
         const dir = await this.overtexDir(repo);
         await this.checkSshCommand(repo);
         const theirs = `${code.repo.path} on ${hostName(code.repo.host)}`;
+        // An answer code may be for a project that is not the one on screen: then say which.
+        const project = path.basename(repo.rootUri.fsPath);
+        const elsewhere = !fresh && !this.inWindow(this.api!, repo);
         const connected = coauthorRemote(repo, dir, code.repo);
         if (connected) {
-          throw new Refusal(`this project already gets changes from ${theirs} (as ${connected}).`);
+          throw new Refusal(`${elsewhere ? project : 'this project'} already gets changes from ${theirs} (as ${connected}).`);
         }
         if (code.kind === 'join') {
           const meta = readMeta(dir, code.id);
@@ -833,7 +839,7 @@ class GitSync implements vscode.Disposable {
         let own = await this.ownCopy(repo, args);
         if (!own) {
           if (code.kind === 'join') {
-            throw new Refusal('the project has no online copy of its own any more. Put it on GitHub or GitLab and make a new invite code.');
+            throw new Refusal(`${elsewhere ? project : 'the project'} has no online copy of its own any more. Put it on GitHub or GitLab and make a new invite code.`);
           }
           own = await this.makeOwnCopy(
             repo,
@@ -850,7 +856,7 @@ class GitSync implements vscode.Disposable {
           args.yes ||
           (await vscode.window.showInformationMessage(
             `Give ${theirs} read access to your copy ${own.repo.path}? Your co-author can then get your changes, but cannot change your copy.`,
-            { modal: true },
+            { modal: true, detail: elsewhere ? `This is for ${project} (${repo.rootUri.fsPath}), where you made the invite.` : undefined },
             'Give Read Access'
           ));
         if (!ok) {
@@ -884,8 +890,7 @@ class GitSync implements vscode.Disposable {
         } else {
           result = name;
           await this.setSent(withoutSent(readSent(this.state.get(SENT)), code.id));
-          const project = path.basename(repo.rootUri.fsPath);
-          if (this.inWindow(this.api!, repo)) {
+          if (!elsewhere) {
             void vscode.window
               .showInformationMessage(`Overtex: connected. You can now get changes from ${theirs}, and they from you.`, 'Get Changes')
               .then((c) => c && vscode.commands.executeCommand('overtex.getChanges', { uri: repo.rootUri }));

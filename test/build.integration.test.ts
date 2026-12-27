@@ -35,7 +35,8 @@ describe.skipIf(!hasTex)('build + synctex (real TeX)', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.cpSync(path.resolve(__dirname, 'fixtures'), tmp, { recursive: true });
     result = await new Builder(() => settings).build(main);
-  });
+    // A real build with BibTeX takes about 10 s, more on a busy computer.
+  }, 60_000);
 
   afterAll(() => {
     fs.rmSync(tmp, { recursive: true, force: true });
