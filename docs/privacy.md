@@ -37,7 +37,7 @@ Builds may go online in two cases you choose: [Tectonic](building.md#tectonic) d
 - GitHub uses VS Code's own GitHub sign-in.
 - GitLab, Codeberg, Gitea and Forgejo tokens are kept in VS Code's secret storage once the server has accepted them, sent only to the server they were entered for, and never put in an address.
 - Joining a project you were invited to gives git your sign-in for that one clone, sent only to the project's own server. It is not saved in the cloned project.
-- Invite-code keys are kept in the project's `.git/overtex` folder, one per co-author. While you wait for a co-author, the answer code is kept there too; it holds an address and a public key, nothing secret.
+- Invite-code keys are kept in the project's `.git/overtex` folder, one per co-author. While you wait for a co-author, the answer code is kept there too; it holds an address and a public key, nothing secret. The invite codes you made, which hold the same, and the folders of their projects are kept in VS Code's own storage until they are answered.
 
 ## Workspace Trust
 

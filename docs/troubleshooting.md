@@ -75,7 +75,7 @@ LaTeX Workshop is building on save too. Overtex offers to turn one of them off; 
 
 ## The folder is empty after entering an invite code
 
-Your co-author has to enter your answer code first. Click **Waiting for co-author** in the status bar to copy the code again, send it to them, and ask them to run **Overtex: Enter Invite Code** in the project they invited you to. The files then appear in your folder; **Check Now** looks right away.
+Your co-author has to enter your answer code first. Click **Waiting for co-author** in the status bar to copy the code again, send it to them, and ask them to run **Overtex: Enter Invite Code** with it. The files then appear in your folder; **Check Now** looks right away.
 
 ## Still stuck?
 
